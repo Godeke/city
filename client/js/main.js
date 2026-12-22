@@ -180,7 +180,10 @@ async function openCityView(prefetchedCity = null, prefetchedSociety = null) {
     onToggleArchive: (tab) => archiveUI.toggle(tab),
     onContextUpdate: (ctx) => {
       if (ctx.nearest) {
-        if (ctx.nearest.kind === 'npc') {
+        if (ctx.nearest.kind === 'door') {
+          const b = ctx.nearest.data;
+          interactPrompt.textContent = `[E] ${b._doorOpen ? 'Close' : 'Open'} Door — ${b.name} (${b.kind})`;
+        } else if (ctx.nearest.kind === 'npc') {
           interactPrompt.textContent = `[E] Speak with ${ctx.nearest.data.name} (${ctx.nearest.data.profession})`;
         } else if (ctx.nearest.kind === 'monument') {
           interactPrompt.textContent = `[E] Read Monument: ${ctx.nearest.data.name}`;
@@ -213,15 +216,24 @@ function renderCityHud() {
   const clock = lv ? lv.clock : `Y${app.cityData.current_year} • Spring • 09:00`;
   const scale = lv ? lv.time_scale : 1;
 
-  // Find key landmark coordinates for convenient fast-walk shortcuts
+  // Find key workplace & civic landmark doorsteps (standing 1.2m outside facing the door!)
   const findB = (kind) => app.cityData.buildings.find((b) => b.kind === kind);
+  const doorStop = (label, kind) => {
+    const b = findB(kind);
+    if (!b) return null;
+    const dx = b.x - b.door[0];
+    const dz = b.z - b.door[1];
+    return [label, b.door[0], b.door[1], Math.atan2(dx, dz)];
+  };
   const landmarks = [
-    ['North Gate', app.cityData.spawn[0], app.cityData.spawn[2]],
-    ['Central Plaza', 0, 10],
-    findB('Civic Archive') ? ['Grand Archive', findB('Civic Archive').door[0], findB('Civic Archive').door[1]] : null,
-    findB('Tavern') ? ['Tavern', findB('Tavern').door[0], findB('Tavern').door[1]] : null,
-    findB('Market Hall') ? ['Market Hall', findB('Market Hall').door[0], findB('Market Hall').door[1]] : null,
-    findB('Historic Ruin') ? ['Era 1 Ruins', findB('Historic Ruin').door[0], findB('Historic Ruin').door[1]] : null,
+    ['Central Plaza', 0, 10, Math.PI],
+    doorStop('Smithy', 'Smithy'),
+    doorStop('Bakery', 'Bakery'),
+    doorStop('Weaver', 'Weaver\'s Hall'),
+    doorStop('Apothecary', 'Apothecary'),
+    doorStop('Tavern', 'Tavern'),
+    doorStop('Grand Archive', 'Civic Archive'),
+    doorStop('Market Hall', 'Market Hall'),
   ].filter(Boolean);
 
   leftPanel.innerHTML = `
@@ -266,7 +278,7 @@ function renderCityHud() {
     <h3>Quick Waypoints</h3>
     <div class="overlay-grid">
       ${landmarks
-        .map(([label, lx, lz]) => `<button class="btn-secondary" data-tp="${lx},${lz}">${label}</button>`)
+        .map(([label, lx, lz, lyaw]) => `<button class="btn-secondary" data-tp="${lx},${lz},${lyaw ?? ''}">${label}</button>`)
         .join('')}
     </div>
   `;
@@ -286,9 +298,11 @@ function renderCityHud() {
   });
   leftPanel.querySelectorAll('[data-tp]').forEach((b) => {
     b.addEventListener('click', () => {
-      const [tx, tz] = b.dataset.tp.split(',').map(Number);
+      const parts = b.dataset.tp.split(',');
+      const tx = Number(parts[0]), tz = Number(parts[1]);
+      const tyaw = parts[2] !== '' && parts[2] !== undefined ? Number(parts[2]) : null;
       if (app.activeView && app.activeView.teleportTo) {
-        app.activeView.teleportTo(tx, tz);
+        app.activeView.teleportTo(tx, tz, tyaw);
         showToast(`Walked to ${b.textContent}`);
       }
     });

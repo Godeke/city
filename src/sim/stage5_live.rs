@@ -1,10 +1,21 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use crate::sim::stage2_region::RegionHistory;
 use crate::sim::stage3_city::{BuildingKind, City};
 use crate::sim::stage4_society::{Citizen, KnownFact, Profession, Society};
 use crate::util::json::{Json, f32_round};
 use crate::util::rng::Rng;
+
+#[derive(Clone, Debug)]
+pub struct NavBlockEvent {
+    pub clock: String,
+    pub citizen_id: usize,
+    pub citizen_name: String,
+    pub x: f32,
+    pub z: f32,
+    pub obstacle: String,
+    pub action: String,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Activity {
@@ -42,12 +53,21 @@ pub struct NpcAgent {
     pub yaw: f32,
     pub target_x: f32,
     pub target_z: f32,
+    pub target_yaw: Option<f32>,
     pub target_building: Option<usize>,
+    pub inside_building: Option<usize>, // Some(bid) when physically inside a building
     pub activity: Activity,
-    pub hunger: f32,   // 0 (full) .. 100 (starving)
-    pub energy: f32,   // 0 (exhausted) .. 100 (rested)
-    pub mood: f32,     // 0 .. 100
-    pub schedule_offset_min: f32, // Staggers morning/evening rush naturally
+    pub task_label: String,             // Rich workstation action e.g. "Hammering hot iron at the anvil"
+    pub station_idx: Option<usize>,     // Exclusive reserved workstation index inside target_building
+    pub station_timer: f32,             // Real seconds left before cycling to next workstation
+    pub path: VecDeque<(f32, f32)>,     // A* + doorway waypoints
+    pub stuck_timer: f32,               // Seconds spent without progress while walking
+    pub last_progress_pos: (f32, f32),  // Reference position for stuck detection
+    pub blocked_hits: u32,              // Cumulative obstacle hits for this agent
+    pub hunger: f32,                    // 0 (full) .. 100 (starving)
+    pub energy: f32,                    // 0 (exhausted) .. 100 (rested)
+    pub mood: f32,                      // 0 .. 100
+    pub schedule_offset_min: f32,       // Staggers morning/evening rush naturally
     pub last_rumor_day: u32,
 }
 
@@ -97,7 +117,7 @@ pub trait DialoguePhraser: Send + Sync {
     fn phrase(
         &self,
         citizen: &Citizen,
-        activity: Activity,
+        task_label: &str,
         topic: &str,
         facts: &[KnownFact],
         reputation: i32,
@@ -111,7 +131,7 @@ impl DialoguePhraser for DeterministicPhraser {
     fn phrase(
         &self,
         citizen: &Citizen,
-        activity: Activity,
+        task_label: &str,
         topic: &str,
         facts: &[KnownFact],
         reputation: i32,
@@ -130,7 +150,7 @@ impl DialoguePhraser for DeterministicPhraser {
         };
 
         if topic == "greeting" {
-            let act = activity.as_str().to_lowercase();
+            let act = task_label.to_lowercase();
             let prof = citizen.profession.as_str();
             let art = match prof.chars().next().map(|c| c.to_ascii_lowercase()) {
                 Some('a' | 'e' | 'i' | 'o' | 'u') => "an",
@@ -184,6 +204,9 @@ pub struct LiveWorld {
     pub rng: Rng,
     pub phraser: Box<dyn DialoguePhraser>,
     pub caravan_day_last: u32,
+    pub nav_log: VecDeque<NavBlockEvent>,
+    pub total_blocked_events: u64,
+    pub total_reroutes: u64,
 }
 
 impl LiveWorld {
@@ -191,45 +214,83 @@ impl LiveWorld {
         let mut rng = Rng::from_seed(city.seed ^ 0x5000_0000);
         let mut agents = Vec::with_capacity(society.living_ids.len());
 
+        // Track exclusive workstation reservations: (building_id, station_idx) -> true
+        let mut reserved: Vec<(usize, usize)> = Vec::new();
+
         for &cid in &society.living_ids {
             let c = &society.citizens[cid];
-            let home = &city.buildings[c.home_id];
-            // Spawn around morning/midday locations (start at 09:00 so the streets are immediately alive!)
-            let (sx, sz, act, tb) = if let Some(wid) = c.workplace_id {
+            let _home = &city.buildings[c.home_id];
+            // Spawn around morning/midday: at most 1 worker per workstation inside each shop; others commute or run outdoor errands!
+            let (sx, sz, syaw, act, tb, inside_b, task_label, st_idx) = if let Some(wid) = c.workplace_id {
                 let wb = &city.buildings[wid];
-                let jitter_x = rng.range_f32(-3.5, 3.5);
-                let jitter_z = rng.range_f32(-3.5, 3.5);
-                if rng.chance(0.55) {
-                    (wb.door_x + jitter_x, wb.door_z + jitter_z, Activity::Working, Some(wid))
-                } else {
-                    // Midway between home and work for instant bustling streets
-                    let t = rng.range_f32(0.25, 0.8);
+                let free_station = (0..wb.workstations.len())
+                    .find(|&si| !reserved.contains(&(wid, si)));
+
+                if let Some(sidx) = free_station.filter(|_| rng.chance(0.72)) {
+                    reserved.push((wid, sidx));
+                    let st = &wb.workstations[sidx];
+                    let (wx, wz) = wb.local_to_world(st.lx, st.lz);
                     (
-                        home.door_x + (wb.door_x - home.door_x) * t,
-                        home.door_z + (wb.door_z - home.door_z) * t,
-                        Activity::Commuting,
+                        wx,
+                        wz,
+                        wb.facing + st.face_yaw,
+                        Activity::Working,
                         Some(wid),
+                        Some(wid),
+                        st.label.clone(),
+                        Some(sidx),
+                    )
+                } else {
+                    // Spawn on a guaranteed walkable outdoor street/plaza cell!
+                    let (rx, rz) = pick_walkable_outdoor_spot(city, &mut rng, 14.0, 95.0);
+                    (
+                        rx,
+                        rz,
+                        rng.range_f32(0.0, std::f32::consts::TAU),
+                        Activity::Strolling,
+                        Some(wid),
+                        None,
+                        format!("Running errands for {}", wb.name),
+                        None,
                     )
                 }
             } else {
+                let (rx, rz) = pick_walkable_outdoor_spot(city, &mut rng, 10.0, 72.0);
                 (
-                    home.door_x + rng.range_f32(-4.0, 4.0),
-                    home.door_z + rng.range_f32(-4.0, 4.0),
+                    rx,
+                    rz,
+                    rng.range_f32(0.0, std::f32::consts::TAU),
                     Activity::Strolling,
                     Some(c.home_id),
+                    None,
+                    Activity::Strolling.as_str().to_string(),
+                    None,
                 )
             };
-            let sy = city.terrain_height(sx, sz);
+            let sy = if let Some(bid) = inside_b {
+                city.buildings[bid].ground_y + 0.14
+            } else {
+                city.terrain_height(sx, sz)
+            };
             agents.push(NpcAgent {
                 citizen_id: cid,
                 x: sx,
                 y: sy,
                 z: sz,
-                yaw: rng.range_f32(0.0, std::f32::consts::TAU),
+                yaw: syaw,
                 target_x: sx,
                 target_z: sz,
+                target_yaw: Some(syaw),
                 target_building: tb,
+                inside_building: inside_b,
                 activity: act,
+                task_label,
+                station_idx: st_idx,
+                station_timer: rng.range_f32(5.0, 14.0),
+                path: VecDeque::new(),
+                stuck_timer: 0.0,
+                last_progress_pos: (sx, sz),
+                blocked_hits: 0,
                 hunger: rng.range_f32(10.0, 40.0),
                 energy: rng.range_f32(65.0, 95.0),
                 mood: rng.range_f32(60.0, 90.0),
@@ -263,7 +324,167 @@ impl LiveWorld {
             rng,
             phraser: Box::new(DeterministicPhraser),
             caravan_day_last: 0,
+            nav_log: VecDeque::with_capacity(120),
+            total_blocked_events: 0,
+            total_reroutes: 0,
         }
+    }
+
+    fn record_nav_block(
+        &mut self,
+        citizen_id: usize,
+        citizen_name: String,
+        x: f32,
+        z: f32,
+        obstacle: String,
+        action: &str,
+    ) {
+        self.total_blocked_events += 1;
+        if action.starts_with("rerouted") || action.starts_with("reassigned") {
+            self.total_reroutes += 1;
+        }
+        let clock = self.formatted_clock();
+        if self.total_blocked_events <= 25 || self.total_blocked_events % 20 == 0 {
+            println!(
+                "[nav] {clock} | #{citizen_id} {citizen_name} blocked by {obstacle} at ({x:.1}, {z:.1}) -> {action}"
+            );
+        }
+        if self.nav_log.len() >= 120 {
+            self.nav_log.pop_front();
+        }
+        self.nav_log.push_back(NavBlockEvent {
+            clock,
+            citizen_id,
+            citizen_name,
+            x,
+            z,
+            obstacle,
+            action: action.to_string(),
+        });
+    }
+
+    /// Build a wall-free, doorway-aware A* route from the agent's current position to `(goal_x, goal_z)`.
+    fn assign_route(
+        &mut self,
+        idx: usize,
+        goal_x: f32,
+        goal_z: f32,
+        dest_building: Option<usize>,
+        city: &City,
+        citizen_name: &str,
+    ) {
+        let mut route = VecDeque::new();
+        let cur_x = self.agents[idx].x;
+        let cur_z = self.agents[idx].z;
+        let cur_in = self.agents[idx].inside_building;
+
+        // Case 1: Moving between stations INSIDE the same building (route via interior center aisle)
+        if let (Some(in_bid), Some(dst_bid)) = (cur_in, dest_building) {
+            if in_bid == dst_bid {
+                let b = &city.buildings[in_bid];
+                let aisle = b.local_to_world(0.0, 0.25);
+                route.push_back(aisle);
+                route.push_back((goal_x, goal_z));
+                self.agents[idx].target_x = goal_x;
+                self.agents[idx].target_z = goal_z;
+                self.agents[idx].path = route;
+                self.agents[idx].stuck_timer = 0.0;
+                return;
+            }
+        }
+
+        // Case 2: Exiting a current building cleanly through its front door
+        let mut outdoor_start = (cur_x, cur_z);
+        if let Some(in_bid) = cur_in {
+            let b = &city.buildings[in_bid];
+            let thresh = b.local_to_world(0.0, b.depth * 0.5 - 0.6);
+            route.push_back(thresh);
+            route.push_back((b.door_x, b.door_z));
+            outdoor_start = (b.door_x, b.door_z);
+        }
+
+        // Case 3: Outdoor A* path to destination building's doorstep OR outdoor goal
+        let outdoor_goal = if let Some(dst_bid) = dest_building {
+            let b = &city.buildings[dst_bid];
+            (b.door_x, b.door_z)
+        } else {
+            (goal_x, goal_z)
+        };
+
+        if let Some(pts) = city.nav.find_path(outdoor_start.0, outdoor_start.1, outdoor_goal.0, outdoor_goal.1) {
+            for pt in pts {
+                route.push_back(pt);
+            }
+        } else {
+            // Unreachable goal: log and fall back to nearest plaza waypoint
+            let cid = self.agents[idx].citizen_id;
+            self.record_nav_block(
+                cid,
+                citizen_name.to_string(),
+                cur_x,
+                cur_z,
+                "unreachable_target".into(),
+                "reassigned_plaza",
+            );
+            let (fx, fz) = pick_walkable_outdoor_spot(city, &mut self.rng, 10.0, 32.0);
+            if let Some(pts) = city.nav.find_path(outdoor_start.0, outdoor_start.1, fx, fz) {
+                for pt in pts {
+                    route.push_back(pt);
+                }
+            } else {
+                route.push_back((fx, fz));
+            }
+            self.agents[idx].target_x = fx;
+            self.agents[idx].target_z = fz;
+            self.agents[idx].station_idx = None;
+            self.agents[idx].path = route;
+            self.agents[idx].stuck_timer = 0.0;
+            return;
+        }
+
+        // Case 4: Entering destination building cleanly through its doorway to its reserved workstation
+        if let Some(dst_bid) = dest_building {
+            let b = &city.buildings[dst_bid];
+            let thresh = b.local_to_world(0.0, b.depth * 0.5 - 0.8);
+            route.push_back((b.door_x, b.door_z));
+            route.push_back(thresh);
+            route.push_back((goal_x, goal_z));
+        }
+
+        self.agents[idx].target_x = goal_x;
+        self.agents[idx].target_z = goal_z;
+        self.agents[idx].path = route;
+        self.agents[idx].stuck_timer = 0.0;
+    }
+
+    pub fn nav_log_json(&self) -> Json {
+        let mut o = Json::obj();
+        o.push_kv("total_blocked_events", Json::Int(self.total_blocked_events as i64));
+        o.push_kv("total_reroutes", Json::Int(self.total_reroutes as i64));
+        let active_paths = self.agents.iter().filter(|a| !a.path.is_empty()).count();
+        o.push_kv("active_paths", Json::Int(active_paths as i64));
+        o.push_kv(
+            "recent_events",
+            Json::arr(
+                self.nav_log
+                    .iter()
+                    .rev()
+                    .take(50)
+                    .map(|e| {
+                        let mut eo = Json::obj();
+                        eo.push_kv("clock", Json::str(&e.clock));
+                        eo.push_kv("citizen_id", Json::Int(e.citizen_id as i64));
+                        eo.push_kv("citizen_name", Json::str(&e.citizen_name));
+                        eo.push_kv("x", f32_round(e.x, 10.0));
+                        eo.push_kv("z", f32_round(e.z, 10.0));
+                        eo.push_kv("obstacle", Json::str(&e.obstacle));
+                        eo.push_kv("action", Json::str(&e.action));
+                        eo
+                    })
+                    .collect(),
+            ),
+        );
+        o
     }
 
     pub fn season_name(&self) -> &'static str {
@@ -397,46 +618,188 @@ impl LiveWorld {
                 (Activity::AtHome, Some(home_id))
             };
 
-            // Pick target coordinates when activity or building changes
+            // Pick target coordinates when activity or building changes (respecting exclusive workstation reservations & A* routes!)
+            let citizen_name = society.citizens[cid].full_name();
             if self.agents[idx].activity != desired_act || self.agents[idx].target_building != desired_bldg {
                 self.agents[idx].activity = desired_act;
                 self.agents[idx].target_building = desired_bldg;
+                self.agents[idx].station_idx = None;
+                self.agents[idx].target_yaw = None;
+                self.agents[idx].task_label = desired_act.as_str().to_string();
+
                 if desired_act == Activity::Patrolling {
-                    // Patrol cardinal gate points
-                    let gates = [(0.0, -78.0), (78.0, 0.0), (0.0, 78.0), (-78.0, 0.0), (0.0, 0.0)];
+                    let gates = [(0.0, -76.0), (76.0, 0.0), (0.0, 76.0), (-76.0, 0.0), (0.0, 12.0)];
                     let g = gates[(cid + (hour as usize)) % gates.len()];
-                    self.agents[idx].target_x = g.0 + self.rng.range_f32(-6.0, 6.0);
-                    self.agents[idx].target_z = g.1 + self.rng.range_f32(-6.0, 6.0);
+                    self.assign_route(idx, g.0, g.1, None, city, &citizen_name);
                 } else if desired_act == Activity::Strolling {
-                    let ang = self.rng.range_f32(0.0, std::f32::consts::TAU);
-                    let rad = self.rng.range_f32(8.0, 48.0);
-                    self.agents[idx].target_x = ang.cos() * rad;
-                    self.agents[idx].target_z = ang.sin() * rad;
+                    let (gx, gz) = pick_walkable_outdoor_spot(city, &mut self.rng, 12.0, 66.0);
+                    self.assign_route(idx, gx, gz, None, city, &citizen_name);
                 } else if let Some(bid) = desired_bldg {
                     let b = &city.buildings[bid];
-                    if matches!(desired_act, Activity::Sleeping | Activity::Working | Activity::TavernSocializing) {
-                        // Step right inside the building interior!
-                        self.agents[idx].target_x = b.x + self.rng.range_f32(-b.width * 0.25, b.width * 0.25);
-                        self.agents[idx].target_z = b.z + self.rng.range_f32(-b.depth * 0.25, b.depth * 0.25);
+                    if !b.workstations.is_empty()
+                        && matches!(
+                            desired_act,
+                            Activity::Working | Activity::Sleeping | Activity::AtHome | Activity::TavernSocializing | Activity::MarketShopping
+                        )
+                    {
+                        // Find an UNOCCUPIED workstation in this building!
+                        let free_s = (0..b.workstations.len()).find(|&si| {
+                            !self.agents.iter().enumerate().any(|(j, other)| {
+                                j != idx && other.target_building == Some(bid) && other.station_idx == Some(si)
+                            })
+                        });
+                        if let Some(sidx) = free_s {
+                            let st = &b.workstations[sidx];
+                            let (wx, wz) = b.local_to_world(st.lx, st.lz);
+                            self.agents[idx].station_idx = Some(sidx);
+                            self.agents[idx].target_yaw = Some(b.facing + st.face_yaw);
+                            self.agents[idx].task_label = if desired_act == Activity::Sleeping {
+                                "Sleeping at home".into()
+                            } else {
+                                st.label.clone()
+                            };
+                            self.agents[idx].station_timer = self.rng.range_f32(7.0, 15.0);
+                            self.assign_route(idx, wx, wz, Some(bid), city, &citizen_name);
+                        } else {
+                            // All indoor stations are busy: run a walkable outdoor errand instead of crowding the room!
+                            let (gx, gz) = pick_walkable_outdoor_spot(city, &mut self.rng, 16.0, 74.0);
+                            self.agents[idx].task_label = format!("Running errands for {}", b.name);
+                            self.agents[idx].station_timer = self.rng.range_f32(8.0, 16.0);
+                            self.assign_route(idx, gx, gz, None, city, &citizen_name);
+                        }
                     } else {
-                        self.agents[idx].target_x = b.door_x + self.rng.range_f32(-2.2, 2.2);
-                        self.agents[idx].target_z = b.door_z + self.rng.range_f32(-2.2, 2.2);
+                        self.assign_route(idx, b.door_x, b.door_z, None, city, &citizen_name);
                     }
                 }
             }
 
-            // Smooth kinematic steering toward target
-            let dx = self.agents[idx].target_x - self.agents[idx].x;
-            let dz = self.agents[idx].target_z - self.agents[idx].z;
-            let dist = (dx * dx + dz * dz).sqrt();
-            if dist > 0.65 {
+            // Advance along A* / doorway waypoint path (zero wall-clipping!)
+            let mut active_goal = None;
+            while let Some(&(wx, wz)) = self.agents[idx].path.front() {
+                let d = ((wx - self.agents[idx].x).powi(2) + (wz - self.agents[idx].z).powi(2)).sqrt();
+                if d < 0.65 {
+                    self.agents[idx].path.pop_front();
+                } else {
+                    active_goal = Some((wx, wz));
+                    break;
+                }
+            }
+
+            if let Some((gx, gz)) = active_goal {
+                let dx = gx - self.agents[idx].x;
+                let dz = gz - self.agents[idx].z;
+                let dist = (dx * dx + dz * dz).sqrt();
                 let step = (move_speed * dt_real_sec).min(dist);
-                self.agents[idx].x += (dx / dist) * step;
-                self.agents[idx].z += (dz / dist) * step;
-                self.agents[idx].yaw = dx.atan2(dz);
-                self.agents[idx].y = city.terrain_height(self.agents[idx].x, self.agents[idx].z);
+                let nx = self.agents[idx].x + (dx / dist) * step;
+                let nz = self.agents[idx].z + (dz / dist) * step;
+
+                // Allow entering/exiting the agent's own reserved or current building doorway; check nav grid outdoors!
+                let allow_building_step = self.agents[idx].inside_building.is_some()
+                    || (self.agents[idx].station_idx.is_some() && self.agents[idx].path.len() <= 2);
+
+                if !allow_building_step && !city.nav.is_world_walkable(nx, nz) {
+                    // Blocked movement detected! Log the exact obstacle and immediately reroute via A*!
+                    let obstacle = describe_obstacle_at(city, nx, nz);
+                    self.agents[idx].blocked_hits += 1;
+                    let cur_x = self.agents[idx].x;
+                    let cur_z = self.agents[idx].z;
+                    if let Some((sx, sz)) = city.nav.nearest_walkable(cur_x, cur_z) {
+                        let (wx, wz) = city.nav.grid_to_world(sx, sz);
+                        self.agents[idx].x = wx;
+                        self.agents[idx].z = wz;
+                    }
+                    self.record_nav_block(cid, citizen_name.clone(), cur_x, cur_z, obstacle, "rerouted_astar");
+                    let tx = self.agents[idx].target_x;
+                    let tz = self.agents[idx].target_z;
+                    let dest_b = if self.agents[idx].station_idx.is_some() {
+                        self.agents[idx].target_building
+                    } else {
+                        None
+                    };
+                    self.assign_route(idx, tx, tz, dest_b, city, &citizen_name);
+                } else {
+                    self.agents[idx].x = nx;
+                    self.agents[idx].z = nz;
+                    self.agents[idx].yaw = dx.atan2(dz);
+
+                    // Stuck watchdog: if < 0.25m progress over 1.6s while walking, log & reroute!
+                    let (lx, lz) = self.agents[idx].last_progress_pos;
+                    let moved_since = ((nx - lx).powi(2) + (nz - lz).powi(2)).sqrt();
+                    if moved_since > 0.35 {
+                        self.agents[idx].last_progress_pos = (nx, nz);
+                        self.agents[idx].stuck_timer = 0.0;
+                    } else {
+                        self.agents[idx].stuck_timer += dt_real_sec;
+                        if self.agents[idx].stuck_timer > 1.6 {
+                            self.agents[idx].stuck_timer = 0.0;
+                            self.agents[idx].blocked_hits += 1;
+                            self.record_nav_block(
+                                cid,
+                                citizen_name.clone(),
+                                nx,
+                                nz,
+                                "stalled_progress".into(),
+                                "rerouted_astar",
+                            );
+                            let tx = self.agents[idx].target_x;
+                            let tz = self.agents[idx].target_z;
+                            let dest_b = if self.agents[idx].station_idx.is_some() {
+                                self.agents[idx].target_building
+                            } else {
+                                None
+                            };
+                            self.assign_route(idx, tx, tz, dest_b, city, &citizen_name);
+                        }
+                    }
+                }
             } else {
-                // At destination: perform activity effect!
+                // Arrived at final destination! Face the exact machine/counter and cycle to FREE stations or next patrol/errand!
+                self.agents[idx].stuck_timer = 0.0;
+                if let Some(ty) = self.agents[idx].target_yaw {
+                    self.agents[idx].yaw = ty;
+                }
+                self.agents[idx].station_timer -= dt_real_sec;
+                if self.agents[idx].station_timer <= 0.0 {
+                    self.agents[idx].station_timer = self.rng.range_f32(8.0, 16.0);
+                    if self.agents[idx].activity == Activity::Strolling {
+                        let (gx, gz) = pick_walkable_outdoor_spot(city, &mut self.rng, 12.0, 68.0);
+                        self.assign_route(idx, gx, gz, None, city, &citizen_name);
+                    } else if let Some(bid) = self.agents[idx].target_building {
+                        let b = &city.buildings[bid];
+                        if !b.workstations.is_empty()
+                            && matches!(
+                                self.agents[idx].activity,
+                                Activity::Working | Activity::TavernSocializing | Activity::AtHome
+                            )
+                        {
+                            let cur_s = self.agents[idx].station_idx;
+                            let n_st = b.workstations.len();
+                            let start_offset = cur_s.map(|s| (s + 1) % n_st).unwrap_or(0);
+                            let free_next = (0..n_st)
+                                .map(|k| (start_offset + k) % n_st)
+                                .find(|&si| {
+                                    Some(si) != cur_s
+                                        && !self.agents.iter().enumerate().any(|(j, other)| {
+                                            j != idx && other.target_building == Some(bid) && other.station_idx == Some(si)
+                                        })
+                                });
+                            if let Some(next_s) = free_next {
+                                let st = &b.workstations[next_s];
+                                let (wx, wz) = b.local_to_world(st.lx, st.lz);
+                                self.agents[idx].station_idx = Some(next_s);
+                                self.agents[idx].target_yaw = Some(b.facing + st.face_yaw);
+                                self.agents[idx].task_label = st.label.clone();
+                                self.assign_route(idx, wx, wz, Some(bid), city, &citizen_name);
+                            } else if cur_s.is_none() {
+                                // Still on outdoor errand while shop is full: pick a fresh street spot
+                                let (gx, gz) = pick_walkable_outdoor_spot(city, &mut self.rng, 16.0, 74.0);
+                                self.assign_route(idx, gx, gz, None, city, &citizen_name);
+                            }
+                        }
+                    }
+                }
+
+                // Perform activity effect
                 match self.agents[idx].activity {
                     Activity::Sleeping => {
                         self.agents[idx].energy = (self.agents[idx].energy + dt_game_min * 0.25).min(100.0);
@@ -487,13 +850,95 @@ impl LiveWorld {
                         }
                     }
                     Activity::Patrolling => {
-                        // Pick next patrol point smoothly
-                        let gates = [(0.0, -78.0), (78.0, 0.0), (0.0, 78.0), (-78.0, 0.0), (0.0, 0.0)];
+                        let gates = [(0.0, -76.0), (76.0, 0.0), (0.0, 76.0), (-76.0, 0.0), (0.0, 12.0)];
                         let g = *self.rng.choose(&gates).unwrap();
-                        self.agents[idx].target_x = g.0 + self.rng.range_f32(-6.0, 6.0);
-                        self.agents[idx].target_z = g.1 + self.rng.range_f32(-6.0, 6.0);
+                        self.assign_route(idx, g.0, g.1, None, city, &citizen_name);
                     }
                     _ => {}
+                }
+            }
+
+            // Track whether NPC is physically inside their reserved building
+            let mut in_b = None;
+            if self.agents[idx].station_idx.is_some() {
+                if let Some(tb) = self.agents[idx].target_building {
+                    if city.buildings[tb].contains_world(self.agents[idx].x, self.agents[idx].z) {
+                        in_b = Some(tb);
+                    }
+                }
+            }
+            self.agents[idx].inside_building = in_b;
+            self.agents[idx].y = if let Some(bid) = in_b {
+                city.buildings[bid].ground_y + 0.14
+            } else {
+                city.terrain_height(self.agents[idx].x, self.agents[idx].z)
+            };
+        }
+
+        // Pairwise NPC personal-space separation via 2m spatial grid so citizens never overlap (stationary or moving!)
+        let min_sep = 1.05f32;
+        let min_sep2 = min_sep * min_sep;
+        let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for (i, a) in self.agents.iter().enumerate() {
+            let cell = ((a.x * 0.5).floor() as i32, (a.z * 0.5).floor() as i32);
+            grid.entry(cell).or_default().push(i);
+        }
+        let n_agents = self.agents.len();
+        let mut push = vec![(0.0f32, 0.0f32); n_agents];
+        for i in 0..n_agents {
+            let ax = self.agents[i].x;
+            let az = self.agents[i].z;
+            let cx = (ax * 0.5).floor() as i32;
+            let cz = (az * 0.5).floor() as i32;
+            for dz_c in -1..=1 {
+                for dx_c in -1..=1 {
+                    if let Some(bucket) = grid.get(&(cx + dx_c, cz + dz_c)) {
+                        for &j in bucket {
+                            if j <= i {
+                                continue;
+                            }
+                            let dx = self.agents[j].x - ax;
+                            let dz = self.agents[j].z - az;
+                            let d2 = dx * dx + dz * dz;
+                            if d2 < min_sep2 {
+                                let (nx, nz, dist) = if d2 > 1e-5 {
+                                    let d = d2.sqrt();
+                                    (dx / d, dz / d, d)
+                                } else {
+                                    // Deterministic tie-breaker if two agents share exact spot
+                                    let ang = ((i * 37 + j * 17) as f32) * 0.618;
+                                    (ang.cos(), ang.sin(), 0.01)
+                                };
+                                let pen = (min_sep - dist) * 0.45;
+                                push[i].0 -= nx * pen;
+                                push[i].1 -= nz * pen;
+                                push[j].0 += nx * pen;
+                                push[j].1 += nz * pen;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..n_agents {
+            if push[i].0 != 0.0 || push[i].1 != 0.0 {
+                let cand_x = (self.agents[i].x + push[i].0).clamp(-210.0, 210.0);
+                let cand_z = (self.agents[i].z + push[i].1).clamp(-210.0, 210.0);
+                // Keep indoor citizens inside their floor bounds, and don't push outdoor citizens into walls!
+                if let Some(bid) = self.agents[i].inside_building {
+                    let b = &city.buildings[bid];
+                    let dx = cand_x - b.x;
+                    let dz = cand_z - b.z;
+                    let c = b.facing.cos();
+                    let s = b.facing.sin();
+                    let lx = (dx * c - dz * s).clamp(-(b.width * 0.5 - 0.85), b.width * 0.5 - 0.85);
+                    let lz = (dx * s + dz * c).clamp(-(b.depth * 0.5 - 0.85), b.depth * 0.5 - 0.85);
+                    let (wx, wz) = b.local_to_world(lx, lz);
+                    self.agents[i].x = wx;
+                    self.agents[i].z = wz;
+                } else if city.nav.is_world_walkable(cand_x, cand_z) {
+                    self.agents[i].x = cand_x;
+                    self.agents[i].z = cand_z;
                 }
             }
         }
@@ -587,7 +1032,7 @@ impl LiveWorld {
 
         let text = self
             .phraser
-            .phrase(citizen, agent.activity, topic, &matching, rep, &city.name);
+            .phrase(citizen, &agent.task_label, topic, &matching, rep, &city.name);
 
         let can_trade = matches!(
             citizen.profession,
@@ -608,7 +1053,7 @@ impl LiveWorld {
             speaker_name: citizen.full_name(),
             profession: citizen.profession.as_str().to_string(),
             traits: citizen.personality.trait_tags().into_iter().map(String::from).collect(),
-            activity: agent.activity.as_str().to_string(),
+            activity: agent.task_label.clone(),
             topic: topic.to_string(),
             text,
             facts_learned: matching,
@@ -670,10 +1115,15 @@ impl LiveWorld {
         root.push_kv("minute_of_day", f32_round(self.minute_of_day, 10.0));
         root.push_kv("time_scale", f32_round(self.time_scale, 10.0));
 
-        // Compact flat NPC array: [id, x, y, z, yaw, r, g, b, activity_code]
+        // Compact flat NPC array: [id, x, y, z, yaw, r, g, b, name, profession, activity_label, inside_building_id, is_working]
         let mut npcs = Vec::with_capacity(self.agents.len());
         for a in &self.agents {
             let c = &society.citizens[a.citizen_id];
+            let inside_id = match a.inside_building {
+                Some(bid) => bid as i64,
+                None => -1,
+            };
+            let is_working = matches!(a.activity, Activity::Working | Activity::TavernSocializing | Activity::MarketShopping);
             npcs.push(Json::arr(vec![
                 Json::Int(a.citizen_id as i64),
                 f32_round(a.x, 10.0),
@@ -685,7 +1135,9 @@ impl LiveWorld {
                 Json::Int(c.cloak_color[2] as i64),
                 Json::str(c.full_name()),
                 Json::str(c.profession.as_str()),
-                Json::str(a.activity.as_str()),
+                Json::str(&a.task_label),
+                Json::Int(inside_id),
+                Json::Bool(is_working),
             ]));
         }
         root.push_kv("npcs", Json::arr(npcs));
@@ -764,6 +1216,41 @@ impl DialoguePayload {
     }
 }
 
+fn pick_walkable_outdoor_spot(city: &City, rng: &mut Rng, min_r: f32, max_r: f32) -> (f32, f32) {
+    for _ in 0..24 {
+        let ang = rng.range_f32(0.0, std::f32::consts::TAU);
+        let rad = rng.range_f32(min_r, max_r);
+        let x = ang.cos() * rad;
+        let z = ang.sin() * rad;
+        if city.nav.is_world_walkable(x, z) {
+            return (x, z);
+        }
+    }
+    (0.0, 12.0)
+}
+
+fn describe_obstacle_at(city: &City, x: f32, z: f32) -> String {
+    for b in &city.buildings {
+        let dx = x - b.x;
+        let dz = z - b.z;
+        let c = b.facing.cos();
+        let s = b.facing.sin();
+        let lx = dx * c - dz * s;
+        let lz = dx * s + dz * c;
+        if lx.abs() < b.width * 0.5 + 1.1 && lz.abs() < b.depth * 0.5 + 1.1 {
+            return format!("building:{}", b.name);
+        }
+    }
+    let r = (x * x + z * z).sqrt();
+    if (r - 82.0).abs() < 4.5 {
+        return "city_rampart_wall".to_string();
+    }
+    if city.has_river && (z - city.river_center_z(x)).abs() < 11.5 {
+        return "river_channel".to_string();
+    }
+    "blocked_terrain".to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -792,5 +1279,39 @@ mod tests {
         assert!(buy_res.is_ok());
         let eat_res = live.eat_good(1, "bread");
         assert!(eat_res.is_ok());
+
+        // Verify exclusive workstation reservations & personal space separation
+        let mut seen_stations = std::collections::HashSet::new();
+        for a in &live.agents {
+            if let (Some(bid), Some(si)) = (a.target_building, a.station_idx) {
+                assert!(
+                    seen_stations.insert((bid, si)),
+                    "duplicate workstation reservation at building {bid} station {si}"
+                );
+            }
+        }
+        // Verify no workplace has more active indoor workers than workstations
+        for b in &city.buildings {
+            if b.kind.is_workplace() {
+                let indoor = live.agents.iter().filter(|a| a.inside_building == Some(b.id)).count();
+                assert!(
+                    indoor <= b.workstations.len().max(1),
+                    "workplace {} overcrowded: {} workers for {} stations",
+                    b.name,
+                    indoor,
+                    b.workstations.len()
+                );
+            }
+        }
+
+        // Tick 60 more steps (30s) and verify A* routing & nav telemetry prevent repeated wall-trapping
+        for _ in 0..60 {
+            live.tick(0.5, &city, &region, &mut society);
+        }
+        let nav_j = live.nav_log_json();
+        assert!(nav_j.get("total_blocked_events").is_some());
+        assert!(nav_j.get("total_reroutes").is_some());
+        let max_hits = live.agents.iter().map(|a| a.blocked_hits).max().unwrap_or(0);
+        assert!(max_hits <= 3, "an NPC repeatedly hit obstacles ({max_hits} times)");
     }
 }

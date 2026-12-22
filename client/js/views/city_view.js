@@ -1,4 +1,6 @@
 import * as THREE from '/vendor/three.module.min.js';
+import { buildPropMesh } from '/js/views/interior_props.js';
+import { getCityTextures, scaleBoxUVs, scalePlaneUVs } from '/js/views/textures.js';
 
 function rgb(arr) {
   return new THREE.Color(arr[0] / 255, arr[1] / 255, arr[2] / 255);
@@ -34,6 +36,7 @@ export class CityView {
     this.city = cityData;
     this.society = societySummary;
     this.hooks = hooks;
+    this.tex = getCityTextures();
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x88b4d8);
@@ -52,11 +55,14 @@ export class CityView {
     this.lastMoveSent = 0;
 
     // Live entities & physics colliders
-    this.npcMap = new Map();       // citizen_id -> { group, targetPos, curPos, yaw, meta }
-    this.remotePlayers = new Map();// player_id -> { group, targetPos, curPos }
-    this.buildingInteriors = new Map(); // building_id -> THREE.Group (proximity-streamed!)
-    this.obbColliders = [];        // { cx, cz, hx, hz, cos, sin, br }
-    this.circleColliders = [];     // { cx, cz, r }
+    this.npcMap = new Map();            // citizen_id -> { group, leftArm, rightArm, targetPos, curPos, yaw, meta }
+    this.remotePlayers = new Map();     // player_id -> { group, targetPos, curPos }
+    this.buildingInteriors = new Map(); // building_id -> THREE.Group (door-gated!)
+    this.interiorColliders = new Map(); // building_id -> Array<OBB> (active while interior loaded!)
+    this.doorColliders = new Map();     // building_id -> OBB (active while door closed!)
+    this.buildingById = new Map();
+    this.obbColliders = [];             // { cx, cz, hx, hz, cos, sin, br }
+    this.circleColliders = [];          // { cx, cz, r }
     this.currentBuilding = null;
     this.nearestInteract = null;
     this.minuteOfDay = 540;
@@ -75,10 +81,10 @@ export class CityView {
     this.playerMesh.position.copy(this.playerPos);
   }
 
-  addObbCollider(cx, cz, width, depth, rotY) {
+  makeObb(cx, cz, width, depth, rotY) {
     const hx = width * 0.5;
     const hz = depth * 0.5;
-    this.obbColliders.push({
+    return {
       cx,
       cz,
       hx,
@@ -86,7 +92,11 @@ export class CityView {
       cos: Math.cos(rotY),
       sin: Math.sin(rotY),
       br: Math.hypot(hx, hz) + 0.8,
-    });
+    };
+  }
+
+  addObbCollider(cx, cz, width, depth, rotY) {
+    this.obbColliders.push(this.makeObb(cx, cz, width, depth, rotY));
   }
 
   addCircleCollider(cx, cz, r) {
@@ -110,48 +120,67 @@ export class CityView {
     return base;
   }
 
-  resolveCollisions(x, z, radius = 0.42) {
+  resolveSingleObb(px, pz, b, radius) {
+    const dx = px - b.cx;
+    const dz = pz - b.cz;
+    if (Math.abs(dx) > b.br || Math.abs(dz) > b.br) return null;
+
+    // World -> Box local (inverse of Three.js Y rotation)
+    const lx = dx * b.cos - dz * b.sin;
+    const lz = dx * b.sin + dz * b.cos;
+
+    const clx = Math.max(-b.hx, Math.min(b.hx, lx));
+    const clz = Math.max(-b.hz, Math.min(b.hz, lz));
+    const dlx = lx - clx;
+    const dlz = lz - clz;
+    const d2 = dlx * dlx + dlz * dlz;
+    if (d2 >= radius * radius) return null;
+
+    let pushLx = 0, pushLz = 0;
+    if (d2 > 1e-8) {
+      const dist = Math.sqrt(d2);
+      const pen = radius - dist;
+      pushLx = (dlx / dist) * pen;
+      pushLz = (dlz / dist) * pen;
+    } else {
+      const penX = b.hx - Math.abs(lx) + radius;
+      const penZ = b.hz - Math.abs(lz) + radius;
+      if (penX < penZ) pushLx = lx >= 0 ? penX : -penX;
+      else pushLz = lz >= 0 ? penZ : -penZ;
+    }
+    return {
+      x: px + pushLx * b.cos + pushLz * b.sin,
+      z: pz - pushLx * b.sin + pushLz * b.cos,
+    };
+  }
+
+  resolveCollisions(x, z, radius = 0.42, includeInteriors = true) {
     let px = Math.max(-210, Math.min(210, x));
     let pz = Math.max(-210, Math.min(210, z));
 
     for (let iter = 0; iter < 3; iter++) {
-      // Circle vs Oriented Bounding Box (building walls, ramparts, gate pillars)
       for (const b of this.obbColliders) {
-        const dx = px - b.cx;
-        const dz = pz - b.cz;
-        if (Math.abs(dx) > b.br || Math.abs(dz) > b.br) continue;
+        const hit = this.resolveSingleObb(px, pz, b, radius);
+        if (hit) { px = hit.x; pz = hit.z; }
+      }
 
-        // World -> Box local (inverse of Three.js Y rotation)
-        const lx = dx * b.cos - dz * b.sin;
-        const lz = dx * b.sin + dz * b.cos;
+      // Closed doors block entry until opened!
+      for (const [bid, obb] of this.doorColliders.entries()) {
+        const bldg = this.buildingById.get(bid);
+        if (bldg && !bldg._doorOpen) {
+          const hit = this.resolveSingleObb(px, pz, obb, radius);
+          if (hit) { px = hit.x; pz = hit.z; }
+        }
+      }
 
-        const clx = Math.max(-b.hx, Math.min(b.hx, lx));
-        const clz = Math.max(-b.hz, Math.min(b.hz, lz));
-        const dlx = lx - clx;
-        const dlz = lz - clz;
-        const d2 = dlx * dlx + dlz * dlz;
-
-        if (d2 >= radius * radius) continue;
-
-        let pushLx = 0, pushLz = 0;
-        if (d2 > 1e-8) {
-          const dist = Math.sqrt(d2);
-          const pen = radius - dist;
-          pushLx = (dlx / dist) * pen;
-          pushLz = (dlz / dist) * pen;
-        } else {
-          // Inside box: push out along shallowest axis
-          const penX = b.hx - Math.abs(lx) + radius;
-          const penZ = b.hz - Math.abs(lz) + radius;
-          if (penX < penZ) {
-            pushLx = lx >= 0 ? penX : -penX;
-          } else {
-            pushLz = lz >= 0 ? penZ : -penZ;
+      // Active interior workspace/furniture colliders (tables, chairs, looms, forges, ovens, counters...)
+      if (includeInteriors) {
+        for (const list of this.interiorColliders.values()) {
+          for (const obb of list) {
+            const hit = this.resolveSingleObb(px, pz, obb, radius);
+            if (hit) { px = hit.x; pz = hit.z; }
           }
         }
-        // Local push -> World push
-        px += pushLx * b.cos + pushLz * b.sin;
-        pz += -pushLx * b.sin + pushLz * b.cos;
       }
 
       // Circle vs Circle (watchtowers, monuments, tree trunks)
@@ -230,10 +259,17 @@ export class CityView {
       cols[i * 3 + 2] = c[2];
     }
     geo.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+    scalePlaneUVs(geo, 42, 42);
     geo.computeVertexNormals();
     const ground = new THREE.Mesh(
       geo,
-      new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: 0.94 })
+      new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        map: this.tex.meadowGround.map,
+        bumpMap: this.tex.meadowGround.bumpMap,
+        bumpScale: 0.05,
+        roughness: 0.94,
+      })
     );
     this.scene.add(ground);
 
@@ -258,9 +294,16 @@ export class CityView {
 
       // Stone bridge on main South Avenue (x=0)
       const bz = this.city.river_z_offset;
+      const bridgeGeo = scaleBoxUVs(new THREE.BoxGeometry(9.2, 0.7, 25), 9.2, 0.7, 25, 3.2);
       const bridge = new THREE.Mesh(
-        new THREE.BoxGeometry(9.2, 0.7, 25),
-        new THREE.MeshStandardMaterial({ color: 0x8f8a7f, flatShading: true })
+        bridgeGeo,
+        new THREE.MeshStandardMaterial({
+          color: 0xa8a296,
+          map: this.tex.rampartStone.map,
+          bumpMap: this.tex.rampartStone.bumpMap,
+          bumpScale: 0.06,
+          roughness: 0.9,
+        })
       );
       bridge.position.set(0, 0.4, bz);
       this.scene.add(bridge);
@@ -280,10 +323,17 @@ export class CityView {
       }
       pp.setY(i, this.terrainHeight(pp.getX(i), pp.getZ(i)) + 0.06);
     }
+    scalePlaneUVs(plazaGeo, 9.5, 9.5);
     plazaGeo.computeVertexNormals();
     const plaza = new THREE.Mesh(
       plazaGeo,
-      new THREE.MeshStandardMaterial({ color: 0x7b7569, roughness: 0.92 })
+      new THREE.MeshStandardMaterial({
+        color: 0xb8b0a2,
+        map: this.tex.cobblestone.map,
+        bumpMap: this.tex.cobblestone.bumpMap,
+        bumpScale: 0.06,
+        roughness: 0.9,
+      })
     );
     this.scene.add(plaza);
   }
@@ -294,12 +344,13 @@ export class CityView {
     const len = Math.hypot(dx, dz);
     if (len < 0.5) return;
     const steps = Math.max(4, Math.ceil(len / 3.5));
-    // Perpendicular unit vector on XZ plane
     const px = -dz / len;
     const pz = dx / len;
     const hw = r.w * 0.5;
+    const tileLen = 3.2;
 
     const verts = [];
+    const uvs = [];
     const indices = [];
     for (let i = 0; i <= steps; i++) {
       const t = i / steps;
@@ -307,7 +358,6 @@ export class CityView {
       const cz = r.z1 + dz * t;
       const lx = cx - px * hw, lz = cz - pz * hw;
       const rx = cx + px * hw, rz = cz + pz * hw;
-      // Lift smoothly across river bridge deck if road crosses the South Avenue bridge
       const sampleY = (sx, sz) => {
         if (this.city.has_river && Math.abs(sx) <= 4.7 && Math.abs(sz - this.city.river_z_offset) <= 13.0) {
           return Math.max(this.terrainHeight(sx, sz), 0.78);
@@ -316,6 +366,8 @@ export class CityView {
       };
       verts.push(lx, sampleY(lx, lz), lz);
       verts.push(rx, sampleY(rx, rz), rz);
+      const vCoord = (t * len) / tileLen;
+      uvs.push(0, vCoord, r.w / tileLen, vCoord);
       if (i < steps) {
         const a = i * 2;
         const b = a + 1;
@@ -326,6 +378,7 @@ export class CityView {
     }
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
     geo.setIndex(indices);
     geo.computeVertexNormals();
     const mesh = new THREE.Mesh(geo, mat);
@@ -333,15 +386,41 @@ export class CityView {
   }
 
   buildRoadsAndWalls() {
-    const pavedMat = new THREE.MeshStandardMaterial({ color: 0x6f6a60, roughness: 0.92, side: THREE.DoubleSide });
-    const dirtMat = new THREE.MeshStandardMaterial({ color: 0x7a6950, roughness: 0.95, side: THREE.DoubleSide });
+    const pavedMat = new THREE.MeshStandardMaterial({
+      color: 0xbcb5a6,
+      map: this.tex.cobblestone.map,
+      bumpMap: this.tex.cobblestone.bumpMap,
+      bumpScale: 0.06,
+      roughness: 0.9,
+      side: THREE.DoubleSide,
+    });
+    const dirtMat = new THREE.MeshStandardMaterial({
+      color: 0xa69274,
+      map: this.tex.dirtRoad.map,
+      bumpMap: this.tex.dirtRoad.bumpMap,
+      bumpScale: 0.05,
+      roughness: 0.95,
+      side: THREE.DoubleSide,
+    });
 
     for (const r of this.city.roads) {
       this.buildTerrainRibbonRoad(r, r.paved ? pavedMat : dirtMat);
     }
 
-    const wallMat = new THREE.MeshStandardMaterial({ color: 0x848078, flatShading: true, roughness: 0.9 });
-    const towerMat = new THREE.MeshStandardMaterial({ color: 0x757169, flatShading: true, roughness: 0.9 });
+    const wallMat = new THREE.MeshStandardMaterial({
+      color: 0xa6a096,
+      map: this.tex.rampartStone.map,
+      bumpMap: this.tex.rampartStone.bumpMap,
+      bumpScale: 0.07,
+      roughness: 0.9,
+    });
+    const towerMat = new THREE.MeshStandardMaterial({
+      color: 0x948f86,
+      map: this.tex.rampartStone.map,
+      bumpMap: this.tex.rampartStone.bumpMap,
+      bumpScale: 0.075,
+      roughness: 0.9,
+    });
     for (const w of this.city.walls) {
       const dx = w.x2 - w.x1;
       const dz = w.z2 - w.z1;
@@ -358,7 +437,8 @@ export class CityView {
           const offset = side * (5 + leftLen * 0.5);
           const sx = mx + Math.sin(ang) * offset;
           const sz = mz + Math.cos(ang) * offset;
-          const seg = new THREE.Mesh(new THREE.BoxGeometry(2.4, w.h, leftLen), wallMat);
+          const segGeo = scaleBoxUVs(new THREE.BoxGeometry(2.4, w.h, leftLen), 2.4, w.h, leftLen, 3.4);
+          const seg = new THREE.Mesh(segGeo, wallMat);
           seg.position.set(sx, my + w.h * 0.5, sz);
           seg.rotation.y = ang;
           this.scene.add(seg);
@@ -367,25 +447,30 @@ export class CityView {
           const pOff = side * 5.6;
           const px = mx + Math.sin(ang) * pOff;
           const pz = mz + Math.cos(ang) * pOff;
-          const pillar = new THREE.Mesh(new THREE.BoxGeometry(3.4, w.h + 2.4, 3.4), towerMat);
+          const pilGeo = scaleBoxUVs(new THREE.BoxGeometry(3.4, w.h + 2.4, 3.4), 3.4, w.h + 2.4, 3.4, 3.4);
+          const pillar = new THREE.Mesh(pilGeo, towerMat);
           pillar.position.set(px, my + (w.h + 2.4) * 0.5, pz);
           pillar.rotation.y = ang;
           this.scene.add(pillar);
           this.addObbCollider(px, pz, 3.4, 3.4, ang);
         }
-        const lintel = new THREE.Mesh(new THREE.BoxGeometry(2.6, 1.8, 12.2), towerMat);
+        const linGeo = scaleBoxUVs(new THREE.BoxGeometry(2.6, 1.8, 12.2), 2.6, 1.8, 12.2, 3.4);
+        const lintel = new THREE.Mesh(linGeo, towerMat);
         lintel.position.set(mx, my + w.h + 0.6, mz);
         lintel.rotation.y = ang;
         this.scene.add(lintel);
       } else {
-        const seg = new THREE.Mesh(new THREE.BoxGeometry(2.4, w.h, len + 0.6), wallMat);
+        const segGeo = scaleBoxUVs(new THREE.BoxGeometry(2.4, w.h, len + 0.6), 2.4, w.h, len + 0.6, 3.4);
+        const seg = new THREE.Mesh(segGeo, wallMat);
         seg.position.set(mx, my + w.h * 0.5, mz);
         seg.rotation.y = ang;
         this.scene.add(seg);
         this.addObbCollider(mx, mz, 2.4, len + 0.6, ang);
 
         // Corner watchtower
-        const tower = new THREE.Mesh(new THREE.CylinderGeometry(2.2, 2.5, w.h + 2.2, 6), towerMat);
+        const towerGeo = new THREE.CylinderGeometry(2.2, 2.5, w.h + 2.2, 6);
+        scalePlaneUVs(towerGeo, 3.5, (w.h + 2.2) / 3.4);
+        const tower = new THREE.Mesh(towerGeo, towerMat);
         tower.position.set(w.x1, this.terrainHeight(w.x1, w.z1) + (w.h + 2.2) * 0.5, w.z1);
         this.scene.add(tower);
         this.addCircleCollider(w.x1, w.z1, 2.45);
@@ -394,9 +479,31 @@ export class CityView {
   }
 
   buildBuildings() {
-    const timberMat = new THREE.MeshStandardMaterial({ color: 0x4b382a, roughness: 0.9 });
-    const floorMat = new THREE.MeshStandardMaterial({ color: 0x6b5640, roughness: 0.92 });
+    const timberMat = new THREE.MeshStandardMaterial({
+      color: 0x624834,
+      map: this.tex.woodWall.map,
+      bumpMap: this.tex.woodWall.bumpMap,
+      bumpScale: 0.035,
+      roughness: 0.9,
+    });
+    const floorMat = new THREE.MeshStandardMaterial({
+      color: 0xa48058,
+      map: this.tex.floorPlanks.map,
+      bumpMap: this.tex.floorPlanks.bumpMap,
+      bumpScale: 0.035,
+      roughness: 0.88,
+    });
     const windowMat = new THREE.MeshStandardMaterial({ color: 0xf0c97a, emissive: 0x5c3c0e, roughness: 0.4 });
+    const doorLeafMat = new THREE.MeshStandardMaterial({
+      color: 0x8a5d3b,
+      map: this.tex.doorPlanks.map,
+      bumpMap: this.tex.doorPlanks.bumpMap,
+      bumpScale: 0.04,
+      roughness: 0.86,
+    });
+    const ironStrapMat = new THREE.MeshStandardMaterial({ color: 0x2c3038, metalness: 0.5, roughness: 0.5 });
+    const brassMat = new THREE.MeshStandardMaterial({ color: 0xd9ad50, metalness: 0.6, roughness: 0.35 });
+    const darkBackMat = new THREE.MeshBasicMaterial({ color: 0x0c0e13, side: THREE.DoubleSide });
 
     for (const b of this.city.buildings) {
       const grp = new THREE.Group();
@@ -409,95 +516,153 @@ export class CityView {
       const wallThick = 0.34;
       const doorW = 1.9;
       const doorH = 2.45;
+      const isRuin = b.kind === 'Historic Ruin';
 
-      const baseMat = new THREE.MeshStandardMaterial({ color: rgb(b.wc), flatShading: true, roughness: 0.88 });
-      const upperMat = new THREE.MeshStandardMaterial({ color: rgb(b.uc), flatShading: true, roughness: 0.86 });
-      const roofMat = new THREE.MeshStandardMaterial({ color: rgb(b.rc), flatShading: true, roughness: 0.82 });
+      // Choose era- & archetype-appropriate painterly textures!
+      const isWoodBase = ['Carpenter\'s Yard', 'Warehouse', 'Farmstead'].includes(b.kind);
+      const isStoneUpper = ['Keep', 'Guardhouse', 'Civic Archive', 'Guild Hall', 'Market Hall', 'Historic Ruin'].includes(b.kind);
+      const baseTex = isRuin
+        ? this.tex.rampartStone
+        : (isWoodBase ? this.tex.woodWall : this.tex.ashlarStone);
+      const upperTex = isStoneUpper
+        ? this.tex.ashlarStone
+        : (isWoodBase ? this.tex.woodWall : this.tex.halfTimber);
 
-      // Interior stone/timber ground floor slab
-      const floorSlab = new THREE.Mesh(new THREE.BoxGeometry(w - 0.1, 0.14, d - 0.1), floorMat);
+      const baseMat = new THREE.MeshStandardMaterial({
+        color: rgb(b.wc),
+        map: baseTex.map,
+        bumpMap: baseTex.bumpMap,
+        bumpScale: 0.055,
+        roughness: 0.88,
+      });
+      const upperMat = new THREE.MeshStandardMaterial({
+        color: rgb(b.uc),
+        map: upperTex.map,
+        bumpMap: upperTex.bumpMap,
+        bumpScale: 0.045,
+        roughness: 0.86,
+      });
+      const roofMat = new THREE.MeshStandardMaterial({
+        color: rgb(b.rc),
+        map: this.tex.roofShingles.map,
+        bumpMap: this.tex.roofShingles.bumpMap,
+        bumpScale: 0.06,
+        roughness: 0.84,
+      });
+
+      // Interior plank ground floor slab
+      const floorGeo = scaleBoxUVs(new THREE.BoxGeometry(w - 0.1, 0.14, d - 0.1), w - 0.1, 0.14, d - 0.1, 2.4);
+      const floorSlab = new THREE.Mesh(floorGeo, floorMat);
       floorSlab.position.y = 0.07;
       grp.add(floorSlab);
 
-      const isRuin = b.kind === 'Historic Ruin';
       const gHeight = isRuin ? fh * 0.65 : fh;
+      const tileW = 3.2;
 
-      // Ground floor hollow enterable walls (Back, Left, Right, and Front with open doorway!)
-      const backW = new THREE.Mesh(new THREE.BoxGeometry(w, gHeight, wallThick), baseMat);
+      // Ground floor hollow enterable walls with consistent world-space stone/wood UV tiling
+      const backW = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(w, gHeight, wallThick), w, gHeight, wallThick, tileW), baseMat);
       backW.position.set(0, gHeight * 0.5, -d * 0.5 + wallThick * 0.5);
       grp.add(backW);
 
-      const leftW = new THREE.Mesh(new THREE.BoxGeometry(wallThick, gHeight, d), baseMat);
+      const leftW = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(wallThick, gHeight, d), wallThick, gHeight, d, tileW), baseMat);
       leftW.position.set(-w * 0.5 + wallThick * 0.5, gHeight * 0.5, 0);
       grp.add(leftW);
 
-      const rightW = new THREE.Mesh(new THREE.BoxGeometry(wallThick, gHeight, d), baseMat);
+      const rightW = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(wallThick, gHeight, d), wallThick, gHeight, d, tileW), baseMat);
       rightW.position.set(w * 0.5 - wallThick * 0.5, gHeight * 0.5, 0);
       grp.add(rightW);
 
-      // Front wall split around doorway (+Z face)
       const sideW = Math.max(0.4, (w - doorW) * 0.5);
-      const frontL = new THREE.Mesh(new THREE.BoxGeometry(sideW, gHeight, wallThick), baseMat);
+      const frontL = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(sideW, gHeight, wallThick), sideW, gHeight, wallThick, tileW), baseMat);
       frontL.position.set(-w * 0.5 + sideW * 0.5, gHeight * 0.5, d * 0.5 - wallThick * 0.5);
       grp.add(frontL);
 
-      const frontR = new THREE.Mesh(new THREE.BoxGeometry(sideW, gHeight, wallThick), baseMat);
+      const frontR = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(sideW, gHeight, wallThick), sideW, gHeight, wallThick, tileW), baseMat);
       frontR.position.set(w * 0.5 - sideW * 0.5, gHeight * 0.5, d * 0.5 - wallThick * 0.5);
       grp.add(frontR);
 
       if (!isRuin && gHeight > doorH) {
         const transH = gHeight - doorH;
-        const transom = new THREE.Mesh(new THREE.BoxGeometry(doorW, transH, wallThick), baseMat);
+        const transom = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(doorW, transH, wallThick), doorW, transH, wallThick, tileW), baseMat);
         transom.position.set(0, doorH + transH * 0.5, d * 0.5 - wallThick * 0.5);
         grp.add(transom);
 
-        // Timber doorframe
         const lintel = new THREE.Mesh(new THREE.BoxGeometry(doorW + 0.35, 0.22, wallThick + 0.12), timberMat);
         lintel.position.set(0, doorH, d * 0.5 - wallThick * 0.4);
         grp.add(lintel);
+
+        // Dark recessed doorway backing plane (shown only when interior is culled so distant open doors look shadowed, not hollow!)
+        const darkBacking = new THREE.Mesh(new THREE.PlaneGeometry(doorW - 0.04, doorH - 0.12), darkBackMat);
+        darkBacking.position.set(0, doorH * 0.5 + 0.06, d * 0.5 - wallThick - 0.04);
+        grp.add(darkBacking);
+        b._darkBacking = darkBacking;
+
+        // Hinged Textured Plank Door (closed by default; auto-opens for NPCs & [E] for players, auto-closes!)
+        const doorPivot = new THREE.Group();
+        doorPivot.position.set(-doorW * 0.5 + 0.04, 0.14, d * 0.5 - wallThick * 0.5);
+        const leaf = new THREE.Mesh(new THREE.BoxGeometry(doorW - 0.08, doorH - 0.16, 0.12), doorLeafMat);
+        leaf.position.set((doorW - 0.08) * 0.5, (doorH - 0.16) * 0.5, 0);
+        const braceTop = new THREE.Mesh(new THREE.BoxGeometry(doorW - 0.16, 0.14, 0.16), ironStrapMat);
+        braceTop.position.set((doorW - 0.08) * 0.5, doorH - 0.55, 0);
+        const braceBot = new THREE.Mesh(new THREE.BoxGeometry(doorW - 0.16, 0.14, 0.16), ironStrapMat);
+        braceBot.position.set((doorW - 0.08) * 0.5, 0.45, 0);
+        const handleOut = new THREE.Mesh(new THREE.TorusGeometry(0.08, 0.025, 5, 10), brassMat);
+        handleOut.position.set(doorW - 0.34, 1.05, 0.09);
+        const handleIn = new THREE.Mesh(new THREE.TorusGeometry(0.08, 0.025, 5, 10), brassMat);
+        handleIn.position.set(doorW - 0.34, 1.05, -0.09);
+        doorPivot.add(leaf, braceTop, braceBot, handleOut, handleIn);
+        grp.add(doorPivot);
+        b._doorPivot = doorPivot;
       }
 
-      // Ground ceiling slab (keeps interior cozy & sheltered!)
+      b._doorOpen = false;
+      b._doorAngle = 0;
+      b._doorCloseTimer = 0;
+      b._alwaysOpen = isRuin;
+      this.buildingById.set(b.id, b);
+
+      // Ground ceiling slab
       if (!isRuin) {
         const ceil = new THREE.Mesh(new THREE.BoxGeometry(w - 0.1, 0.18, d - 0.1), timberMat);
         ceil.position.y = fh;
         grp.add(ceil);
       }
 
-      // Upper floors (Era-layered overhang!)
+      // Upper floors (Era-layered half-timber overhang!)
       let topY = gHeight;
       if (!isRuin && b.floors > 1) {
         const upperH = (b.floors - 1) * fh;
         const overhang = b.rebuilt_era ? 0.45 : 0.2;
-        const upperBox = new THREE.Mesh(
-          new THREE.BoxGeometry(w + overhang, upperH, d + overhang),
-          upperMat
-        );
+        const uw = w + overhang;
+        const ud = d + overhang;
+        const upperGeo = scaleBoxUVs(new THREE.BoxGeometry(uw, upperH, ud), uw, upperH, ud, 3.2);
+        const upperBox = new THREE.Mesh(upperGeo, upperMat);
         upperBox.position.y = fh + upperH * 0.5;
         grp.add(upperBox);
 
-        // Warm glowing upper windows on front & sides
         const winGeo = new THREE.BoxGeometry(0.95, 1.15, 0.14);
         for (let fl = 1; fl < b.floors; fl++) {
           const wy = fl * fh + fh * 0.5;
           for (const wx of [-w * 0.28, w * 0.28]) {
             const win = new THREE.Mesh(winGeo, windowMat);
-            win.position.set(wx, wy, (d + overhang) * 0.5 + 0.04);
+            win.position.set(wx, wy, ud * 0.5 + 0.04);
             grp.add(win);
           }
         }
         topY = fh * b.floors;
       }
 
-      // Pitched Roof (or Crenellations for Keep/Guardhouse; open broken top for Ruins)
+      // Pitched Shingled Roof (or Crenellations for Keep/Guardhouse; open broken top for Ruins)
       if (!isRuin) {
         if (b.kind === 'Keep' || b.kind === 'Guardhouse') {
-          const parapet = new THREE.Mesh(new THREE.BoxGeometry(w + 0.5, 0.85, d + 0.5), baseMat);
+          const parGeo = scaleBoxUVs(new THREE.BoxGeometry(w + 0.5, 0.85, d + 0.5), w + 0.5, 0.85, d + 0.5, 3.2);
+          const parapet = new THREE.Mesh(parGeo, baseMat);
           parapet.position.y = topY + 0.4;
           grp.add(parapet);
         } else {
           const roofH = Math.min(3.8, Math.max(1.9, Math.min(w, d) * 0.34));
           const roofGeo = new THREE.ConeGeometry(Math.hypot(w, d) * 0.56, roofH, 4);
+          scalePlaneUVs(roofGeo, 4.0, 2.2);
           roofGeo.rotateY(Math.PI / 4);
           const roof = new THREE.Mesh(roofGeo, roofMat);
           roof.position.y = topY + roofH * 0.5;
@@ -526,6 +691,19 @@ export class CityView {
       addWallPart(-w * 0.5 + sideW * 0.5, d * 0.5 - wallThick * 0.5, sideW, wallThick);
       addWallPart(w * 0.5 - sideW * 0.5, d * 0.5 - wallThick * 0.5, sideW, wallThick);
 
+      // Register doorway OBB collider (active only while door is closed!)
+      if (!isRuin) {
+        const dlz = d * 0.5 - wallThick * 0.5;
+        const dwx = b.x + dlz * bSin;
+        const dwz = b.z + dlz * bCos;
+        this.doorColliders.set(b.id, this.makeObb(dwx, dwz, doorW, wallThick + 0.08, b.facing));
+        b._doorWorldX = dwx;
+        b._doorWorldZ = dwz;
+      } else {
+        b._doorWorldX = b.door[0];
+        b._doorWorldZ = b.door[1];
+      }
+
       this.scene.add(grp);
       b._group = grp;
     }
@@ -534,79 +712,130 @@ export class CityView {
   ensureInteriorLoaded(b) {
     if (this.buildingInteriors.has(b.id)) return;
     const ig = new THREE.Group();
-    const wood = new THREE.MeshStandardMaterial({ color: 0x6e4c30, flatShading: true });
-    const darkWood = new THREE.MeshStandardMaterial({ color: 0x4a3322, flatShading: true });
-    const stone = new THREE.MeshStandardMaterial({ color: 0x6c6a66, flatShading: true });
-    const cloth = new THREE.MeshStandardMaterial({ color: 0x9c463c, flatShading: true });
-    const fire = new THREE.MeshStandardMaterial({ color: 0xffa038, emissive: 0xd95b12 });
-    const iron = new THREE.MeshStandardMaterial({ color: 0x3b3f47, metalness: 0.5, roughness: 0.5 });
+    const colliders = [];
+    const bCos = Math.cos(b.facing);
+    const bSin = Math.sin(b.facing);
 
     for (const p of b.props) {
-      let mesh;
-      if (p.k === 'table' || p.k === 'counter') {
-        mesh = new THREE.Mesh(new THREE.BoxGeometry(p.k === 'counter' ? 2.6 : 1.7, 0.88, 0.95), wood);
-        mesh.position.y = 0.44;
-      } else if (p.k === 'bed') {
-        mesh = new THREE.Group();
-        const frame = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.45, 2.0), darkWood);
-        frame.position.y = 0.23;
-        const quilt = new THREE.Mesh(new THREE.BoxGeometry(1.05, 0.16, 1.5), cloth);
-        quilt.position.set(0, 0.5, 0.15);
-        mesh.add(frame, quilt);
-      } else if (p.k === 'bookshelf') {
-        mesh = new THREE.Mesh(new THREE.BoxGeometry(1.6, 2.1, 0.45), darkWood);
-        mesh.position.y = 1.05;
-      } else if (p.k === 'hearth') {
-        mesh = new THREE.Group();
-        const hood = new THREE.Mesh(new THREE.BoxGeometry(1.4, 1.6, 0.75), stone);
-        hood.position.y = 0.8;
-        const flame = new THREE.Mesh(new THREE.ConeGeometry(0.28, 0.5, 5), fire);
-        flame.position.set(0, 0.42, 0.15);
-        mesh.add(hood, flame);
-      } else if (p.k === 'anvil') {
-        mesh = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.78, 0.48), iron);
-        mesh.position.y = 0.39;
-      } else if (p.k === 'barrel') {
-        mesh = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.34, 0.88, 8), wood);
-        mesh.position.y = 0.44;
-      } else if (p.k === 'lectern') {
-        mesh = new THREE.Mesh(new THREE.BoxGeometry(0.75, 1.15, 0.6), darkWood);
-        mesh.position.y = 0.58;
-      } else {
-        mesh = new THREE.Mesh(new THREE.BoxGeometry(0.85, 0.75, 0.85), wood);
-        mesh.position.y = 0.38;
+      ig.add(buildPropMesh(p));
+      if (p.s !== false) {
+        // Transform local prop center & rotation into world-space solid OBB collider
+        const wx = b.x + p.x * bCos + p.z * bSin;
+        const wz = b.z - p.x * bSin + p.z * bCos;
+        colliders.push(this.makeObb(wx, wz, p.w || 0.9, p.d || 0.9, b.facing + (p.r || 0)));
       }
-      mesh.position.x = p.x;
-      mesh.position.z = p.z;
-      mesh.rotation.y = p.r;
-      ig.add(mesh);
     }
+
+    // Warm interior hearth/lantern light so workshops look lively & readable when opened!
+    if (b.kind !== 'Historic Ruin') {
+      const lamp = new THREE.PointLight(0xffd28a, 1.4, Math.max(b.w, b.d) * 1.4, 1.4);
+      lamp.position.set(0, b.fh - 0.55, 0);
+      ig.add(lamp);
+    }
+
     b._group.add(ig);
     this.buildingInteriors.set(b.id, ig);
+    this.interiorColliders.set(b.id, colliders);
   }
 
-  streamNearbyInteriors() {
+  unloadInterior(b) {
+    const ig = this.buildingInteriors.get(b.id);
+    if (ig) {
+      b._group.remove(ig);
+      this.buildingInteriors.delete(b.id);
+    }
+    this.interiorColliders.delete(b.id);
+  }
+
+  toggleDoor(b) {
+    if (b._alwaysOpen) return;
+    b._doorOpen = !b._doorOpen;
+    if (b._doorOpen) {
+      b._doorCloseTimer = 3.5;
+      this.ensureInteriorLoaded(b);
+      if (this.hooks.onToast) this.hooks.onToast(`Opened ${b.name} (${b.kind})`);
+    } else {
+      b._doorCloseTimer = 0;
+      if (this.hooks.onToast) this.hooks.onToast(`Closed ${b.name}`);
+    }
+  }
+
+  streamNearbyInteriors(dt = 0.016) {
     const px = this.playerPos.x;
     const pz = this.playerPos.z;
     let inside = null;
-    for (const b of this.city.buildings) {
-      const dist = Math.hypot(px - b.x, pz - b.z);
-      if (dist < 28) {
-        this.ensureInteriorLoaded(b);
-      } else if (dist > 44 && this.buildingInteriors.has(b.id)) {
-        const ig = this.buildingInteriors.get(b.id);
-        b._group.remove(ig);
-        this.buildingInteriors.delete(b.id);
+
+    // 1. Detect NPCs crossing any doorway threshold (within 48m of player) so NPCs visibly swing doors open!
+    const npcInThreshold = new Set();
+    for (const entry of this.npcMap.values()) {
+      const nDistPlayer = Math.hypot(entry.curPos.x - px, entry.curPos.z - pz);
+      if (nDistPlayer > 52) continue;
+      const moved = entry.curPos.distanceToSquared(entry.targetPos) > 0.002;
+      if (!moved) continue;
+      for (const b of this.city.buildings) {
+        if (b._alwaysOpen) continue;
+        if (Math.hypot(b.x - px, b.z - pz) > 48) continue;
+        const dDoor = Math.hypot(entry.curPos.x - b._doorWorldX, entry.curPos.z - b._doorWorldZ);
+        if (dDoor < 1.95) {
+          npcInThreshold.add(b.id);
+          b._doorOpen = true;
+          b._doorCloseTimer = Math.max(b._doorCloseTimer, 3.0);
+        }
       }
-      // Check if player is physically inside this building's footprint (exact inverse Y rotation)
+    }
+
+    // 2. Update every building's auto-close timer, distant culling (30m), and dark recessed doorway backing
+    for (const b of this.city.buildings) {
       const dx = px - b.x;
       const dz = pz - b.z;
-      const cos = Math.cos(b.facing);
-      const sin = Math.sin(b.facing);
-      const lx = dx * cos - dz * sin;
-      const lz = dx * sin + dz * cos;
-      if (Math.abs(lx) < b.w * 0.48 && Math.abs(lz) < b.d * 0.48) {
-        inside = b;
+      const dist = Math.hypot(dx, dz);
+
+      let playerIn = false;
+      if (dist < Math.max(b.w, b.d)) {
+        const cos = Math.cos(b.facing);
+        const sin = Math.sin(b.facing);
+        const lx = dx * cos - dz * sin;
+        const lz = dx * sin + dz * cos;
+        playerIn = Math.abs(lx) < b.w * 0.48 && Math.abs(lz) < b.d * 0.48;
+        if (playerIn) inside = b;
+      }
+
+      // Shared ~3.5s auto-close timer for BOTH player and NPCs once nobody lingers in the doorway threshold
+      if (!b._alwaysOpen && b._doorOpen) {
+        const playerInDoor = Math.hypot(px - b._doorWorldX, pz - b._doorWorldZ) < 1.65;
+        if (playerInDoor || npcInThreshold.has(b.id)) {
+          b._doorCloseTimer = Math.max(b._doorCloseTimer, 1.8);
+        } else {
+          b._doorCloseTimer -= dt;
+          if (b._doorCloseTimer <= 0) {
+            b._doorOpen = false;
+            b._doorCloseTimer = 0;
+          }
+        }
+      }
+
+      // Skip distant door hinge animation beyond 48m
+      if (b._doorPivot && dist <= 48) {
+        const targetAng = b._doorOpen ? Math.PI * 0.56 : 0;
+        b._doorAngle += (targetAng - b._doorAngle) * Math.min(1, dt * 10);
+        if (!b._doorOpen && b._doorAngle < 0.01) b._doorAngle = 0;
+        b._doorPivot.rotation.y = b._doorAngle;
+      }
+
+      // Distant open-door culling: ALWAYS cull interiors beyond 30m even when a door is open!
+      const withinInteriorRadius = dist < 30;
+      const shouldRenderInterior = playerIn
+        || (withinInteriorRadius && (b._alwaysOpen || b._doorOpen || b._doorAngle > 0.05));
+
+      if (shouldRenderInterior) {
+        this.ensureInteriorLoaded(b);
+      } else if (this.buildingInteriors.has(b.id)) {
+        this.unloadInterior(b);
+      }
+
+      // Show dark recessed doorway backing whenever interior is culled so distant open doors never look hollow!
+      if (b._darkBacking) {
+        b._darkBacking.visible = !this.buildingInteriors.has(b.id);
       }
     }
     this.currentBuilding = inside;
@@ -648,17 +877,30 @@ export class CityView {
 
   createCharacterMesh(cloakColor, labelText = null) {
     const g = new THREE.Group();
-    const cloak = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.24, 0.36, 1.18, 7),
-      new THREE.MeshStandardMaterial({ color: cloakColor, flatShading: true })
-    );
+    const cloakMat = new THREE.MeshStandardMaterial({ color: cloakColor, flatShading: true });
+    const skinMat = new THREE.MeshStandardMaterial({ color: 0xe6c4a4, flatShading: true });
+    const cloak = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.36, 1.18, 7), cloakMat);
     cloak.position.y = 0.64;
-    const head = new THREE.Mesh(
-      new THREE.SphereGeometry(0.22, 8, 7),
-      new THREE.MeshStandardMaterial({ color: 0xe6c4a4, flatShading: true })
-    );
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.22, 8, 7), skinMat);
     head.position.y = 1.44;
-    g.add(cloak, head);
+
+    // Articulated arms for walking stride and crafting/working animations
+    const makeArm = (xOff) => {
+      const pivot = new THREE.Group();
+      pivot.position.set(xOff, 1.16, 0);
+      const sleeve = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.48, 0.13), cloakMat);
+      sleeve.position.y = -0.22;
+      const hand = new THREE.Mesh(new THREE.SphereGeometry(0.065, 6, 5), skinMat);
+      hand.position.y = -0.48;
+      pivot.add(sleeve, hand);
+      return pivot;
+    };
+    const leftArm = makeArm(-0.31);
+    const rightArm = makeArm(0.31);
+    g.add(cloak, head, leftArm, rightArm);
+    g.userData.leftArm = leftArm;
+    g.userData.rightArm = rightArm;
+
     if (labelText) {
       const sp = makeLabelSprite(labelText, 'rgba(14,19,28,0.85)', '#9cd3ff');
       sp.position.y = 2.2;
@@ -679,7 +921,7 @@ export class CityView {
 
     // Sync all living NPCs
     for (const row of msg.npcs || []) {
-      const [id, x, y, z, yaw, r, g, b, name, profession, activity] = row;
+      const [id, x, y, z, yaw, r, g, b, name, profession, activity, insideBldg = -1, isWorking = false] = row;
       let entry = this.npcMap.get(id);
       if (!entry) {
         const mesh = this.createCharacterMesh(new THREE.Color(r / 255, g / 255, b / 255));
@@ -690,13 +932,15 @@ export class CityView {
           curPos: new THREE.Vector3(x, y, z),
           targetPos: new THREE.Vector3(x, y, z),
           yaw,
-          meta: { id, name, profession, activity },
+          meta: { id, name, profession, activity, insideBldg, isWorking },
         };
         this.npcMap.set(id, entry);
       } else {
         entry.targetPos.set(x, y, z);
         entry.yaw = yaw;
         entry.meta.activity = activity;
+        entry.meta.insideBldg = insideBldg;
+        entry.meta.isWorking = isWorking;
       }
     }
 
@@ -793,21 +1037,38 @@ export class CityView {
 
   findNearestInteract() {
     let best = null;
-    let bestD = 5.5;
+    let bestD = 5.2;
+
+    // 1. Check nearby hinged doors first (so you can cleanly open/close doors right in front of you!)
+    for (const b of this.city.buildings) {
+      if (b._alwaysOpen) continue;
+      const d = Math.hypot(b._doorWorldX - this.playerPos.x, b._doorWorldZ - this.playerPos.z);
+      if (d < 3.1 && d < bestD) {
+        bestD = d;
+        best = { kind: 'door', data: b, dist: d };
+      }
+    }
+
+    // 2. Nearby visible NPCs (ignore NPCs hidden behind closed doors!)
     for (const entry of this.npcMap.values()) {
+      if (!entry.group.visible) continue;
       const d = entry.curPos.distanceTo(this.playerPos);
-      if (d < bestD) {
+      if (d < 4.5 && d < bestD) {
         bestD = d;
         best = { kind: 'npc', data: entry.meta, dist: d };
       }
     }
+
+    // 3. Monuments
     for (const m of this.city.monuments) {
       const d = Math.hypot(m.x - this.playerPos.x, m.z - this.playerPos.z);
-      if (d < 5.2 && d < bestD) {
+      if (d < 5.0 && d < bestD) {
         bestD = d;
         best = { kind: 'monument', data: m, dist: d };
       }
     }
+
+    // 4. Inside Civic Archive
     if (!best && this.currentBuilding && this.currentBuilding.kind === 'Civic Archive') {
       best = { kind: 'archive', data: this.currentBuilding, dist: 0 };
     }
@@ -818,10 +1079,12 @@ export class CityView {
   triggerNearestInteract() {
     const target = this.findNearestInteract();
     if (!target) {
-      if (this.hooks.onToast) this.hooks.onToast('Move closer to a citizen, monument, or the Grand Archive.');
+      if (this.hooks.onToast) this.hooks.onToast('Walk up to a building door, citizen, or monument and press [E].');
       return;
     }
-    if (target.kind === 'npc' && this.hooks.onTalkNpc) {
+    if (target.kind === 'door') {
+      this.toggleDoor(target.data);
+    } else if (target.kind === 'npc' && this.hooks.onTalkNpc) {
       this.hooks.onTalkNpc(target.data.id);
     } else if (target.kind === 'monument' && this.hooks.onInspectMonument) {
       this.hooks.onInspectMonument(target.data);
@@ -830,9 +1093,10 @@ export class CityView {
     }
   }
 
-  teleportTo(x, z) {
+  teleportTo(x, z, faceYaw = null) {
     const res = this.resolveCollisions(x, z, 0.42);
     this.playerPos.set(res.x, this.walkableHeight(res.x, res.z), res.z);
+    if (faceYaw !== null) this.playerYaw = faceYaw;
     this.playerMesh.position.copy(this.playerPos);
     if (this.hooks.onPlayerMove) {
       this.hooks.onPlayerMove(this.playerPos.x, this.playerPos.y, this.playerPos.z, this.playerYaw);
@@ -880,15 +1144,47 @@ export class CityView {
       this.hooks.onPlayerMove(this.playerPos.x, this.playerPos.y, this.playerPos.z, this.playerYaw);
     }
 
-    // Smoothly interpolate all NPCs & remote players
+    // Update hinged doors & door-gated interior loading FIRST so NPC indoor culling is exact
+    this.streamNearbyInteriors(dt);
+
+    // Smoothly interpolate all NPCs, cull indoor NPCs whenever their building interior is culled (closed OR >30m away!), and animate work!
     const lerpK = Math.min(1, dt * 6.5);
     const tSec = now * 0.008;
     for (const entry of this.npcMap.values()) {
-      const moved = entry.curPos.distanceToSquared(entry.targetPos) > 0.01;
+      const inB = entry.meta.insideBldg;
+      if (inB !== undefined && inB >= 0) {
+        const visible = this.buildingInteriors.has(inB);
+        entry.group.visible = visible;
+        if (!visible) {
+          entry.curPos.copy(entry.targetPos);
+          continue;
+        }
+      } else {
+        entry.group.visible = true;
+      }
+
+      const moved = entry.curPos.distanceToSquared(entry.targetPos) > 0.015;
       entry.curPos.lerp(entry.targetPos, lerpK);
-      const bob = moved ? Math.abs(Math.sin(tSec + entry.meta.id)) * 0.08 : 0;
+      const phase = tSec + entry.meta.id * 1.3;
+      const bob = moved ? Math.abs(Math.sin(phase)) * 0.08 : (entry.meta.isWorking ? Math.abs(Math.sin(phase * 0.9)) * 0.03 : 0);
       entry.group.position.set(entry.curPos.x, entry.curPos.y + bob, entry.curPos.z);
       entry.group.rotation.y = entry.yaw;
+
+      const la = entry.group.userData.leftArm;
+      const ra = entry.group.userData.rightArm;
+      if (la && ra) {
+        if (moved) {
+          la.rotation.x = Math.sin(phase) * 0.55;
+          ra.rotation.x = -Math.sin(phase) * 0.55;
+        } else if (entry.meta.isWorking) {
+          // Active crafting / hammering / kneading / weaving / writing arm motion!
+          la.rotation.x = -0.55 + Math.sin(phase * 1.1) * 0.25;
+          ra.rotation.x = -0.85 + Math.sin(phase * 1.45) * 0.48;
+        } else {
+          la.rotation.x = 0;
+          ra.rotation.x = 0;
+        }
+      }
     }
     for (const entry of this.remotePlayers.values()) {
       entry.curPos.lerp(entry.targetPos, lerpK);
@@ -896,8 +1192,6 @@ export class CityView {
       entry.group.rotation.y = entry.yaw;
     }
 
-    // Proximity-stream interiors & update contextual HUD prompt
-    this.streamNearbyInteriors();
     const near = this.findNearestInteract();
     if (this.hooks.onContextUpdate) {
       this.hooks.onContextUpdate({
@@ -923,8 +1217,8 @@ export class CityView {
       const horiz = Math.cos(this.camPitch) * camDist;
       let cx = this.playerPos.x - sin * horiz;
       let cz = this.playerPos.z - cos * horiz;
-      // Pull third-person camera clear of walls if needed
-      const camRes = this.resolveCollisions(cx, cz, 0.35);
+      // Pull third-person camera clear of exterior walls if needed (ignore small furniture so camera stays smooth)
+      const camRes = this.resolveCollisions(cx, cz, 0.35, false);
       cx = camRes.x;
       cz = camRes.z;
       const groundAtCam = this.terrainHeight(cx, cz);

@@ -1,9 +1,344 @@
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
 use crate::sim::stage2_region::{ArchMotif, RegionHistory};
 use crate::util::json::{Json, f32_round};
 use crate::util::noise::Noise3D;
 use crate::util::rng::Rng;
 
 pub const CITY_HALF_EXTENT: f32 = 220.0; // 440m x 440m walkable city + outskirts
+pub const NAV_CELL_SIZE: f32 = 2.0;      // 2m navigation cells
+pub const NAV_GRID_DIM: usize = 216;     // 432m x 432m covering [-216, +216]
+pub const NAV_ORIGIN: f32 = -216.0;
+
+#[derive(Clone, Debug)]
+pub struct CityNavGrid {
+    pub dim: usize,
+    pub cell_size: f32,
+    pub origin: f32,
+    /// 0 = blocked (wall/building/river), 1 = road (preferred), 2 = open ground
+    pub cells: Vec<u8>,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+struct AStarNode {
+    f_cost: u32,
+    g_cost: u32,
+    idx: usize,
+}
+
+impl Ord for AStarNode {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.f_cost.cmp(&self.f_cost).then_with(|| other.g_cost.cmp(&self.g_cost))
+    }
+}
+impl PartialOrd for AStarNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl CityNavGrid {
+    pub fn build(city: &City) -> Self {
+        let dim = NAV_GRID_DIM;
+        let cs = NAV_CELL_SIZE;
+        let origin = NAV_ORIGIN;
+        let mut cells = vec![2u8; dim * dim];
+
+        let idx_of = |gx: usize, gz: usize| gz * dim + gx;
+
+        // 1. Mark river channel blocked (except South Avenue stone bridge x in [-4.4, 4.4])
+        if city.has_river {
+            for gz in 0..dim {
+                let wz = origin + (gz as f32 + 0.5) * cs;
+                for gx in 0..dim {
+                    let wx = origin + (gx as f32 + 0.5) * cs;
+                    let rz = city.river_center_z(wx);
+                    if (wz - rz).abs() < 10.0 && wx.abs() > 4.2 {
+                        cells[idx_of(gx, gz)] = 0;
+                    }
+                }
+            }
+        }
+
+        // 2. Mark roads as preferred cost (1)
+        for r in &city.roads {
+            let dx = r.x2 - r.x1;
+            let dz = r.z2 - r.z1;
+            let len = (dx * dx + dz * dz).sqrt();
+            let steps = (len / 1.0).ceil() as usize;
+            let half_w = (r.width * 0.5).max(2.0);
+            for s in 0..=steps {
+                let t = if steps > 0 { s as f32 / steps as f32 } else { 0.0 };
+                let rx = r.x1 + dx * t;
+                let rz = r.z1 + dz * t;
+                let min_gx = (((rx - half_w - origin) / cs).floor() as isize).clamp(0, (dim - 1) as isize) as usize;
+                let max_gx = (((rx + half_w - origin) / cs).ceil() as isize).clamp(0, (dim - 1) as isize) as usize;
+                let min_gz = (((rz - half_w - origin) / cs).floor() as isize).clamp(0, (dim - 1) as isize) as usize;
+                let max_gz = (((rz + half_w - origin) / cs).ceil() as isize).clamp(0, (dim - 1) as isize) as usize;
+                for gz in min_gz..=max_gz {
+                    for gx in min_gx..=max_gx {
+                        if cells[idx_of(gx, gz)] != 0 {
+                            cells[idx_of(gx, gz)] = 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Mark solid city rampart wall segments blocked (keeping all 4 cardinal gate arches wide open!)
+        for w in &city.walls {
+            let dx = w.x2 - w.x1;
+            let dz = w.z2 - w.z1;
+            let len = (dx * dx + dz * dz).sqrt();
+            if len < 0.5 {
+                continue;
+            }
+            let ux = dx / len;
+            let uz = dz / len;
+            let steps = (len / 0.8).ceil() as usize;
+            for s in 0..=steps {
+                let d_along = (s as f32 / steps.max(1) as f32) * len;
+                if w.is_gate {
+                    // Leave a 9.2m central gate opening clear!
+                    let from_mid = (d_along - len * 0.5).abs();
+                    if from_mid < 4.6 {
+                        continue;
+                    }
+                }
+                let wx = w.x1 + ux * d_along;
+                let wz = w.z1 + uz * d_along;
+                let gx = ((wx - origin) / cs).floor() as isize;
+                let gz = ((wz - origin) / cs).floor() as isize;
+                for oz in -1..=1 {
+                    for ox in -1..=1 {
+                        let nx = gx + ox;
+                        let nz = gz + oz;
+                        if nx >= 0 && nx < dim as isize && nz >= 0 && nz < dim as isize {
+                            cells[idx_of(nx as usize, nz as usize)] = 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Mark all building footprints blocked (with 0.6m wall clearance) while ensuring doorway pads stay walkable!
+        for b in &city.buildings {
+            let rad = (b.width.max(b.depth) * 0.5) + 2.0;
+            let min_gx = (((b.x - rad - origin) / cs).floor() as isize).clamp(0, (dim - 1) as isize) as usize;
+            let max_gx = (((b.x + rad - origin) / cs).ceil() as isize).clamp(0, (dim - 1) as isize) as usize;
+            let min_gz = (((b.z - rad - origin) / cs).floor() as isize).clamp(0, (dim - 1) as isize) as usize;
+            let max_gz = (((b.z + rad - origin) / cs).ceil() as isize).clamp(0, (dim - 1) as isize) as usize;
+            let c = b.facing.cos();
+            let s = b.facing.sin();
+            for gz in min_gz..=max_gz {
+                let wz = origin + (gz as f32 + 0.5) * cs;
+                for gx in min_gx..=max_gx {
+                    let wx = origin + (gx as f32 + 0.5) * cs;
+                    let dx = wx - b.x;
+                    let dz = wz - b.z;
+                    let lx = dx * c - dz * s;
+                    let lz = dx * s + dz * c;
+                    if lx.abs() < b.width * 0.5 + 0.65 && lz.abs() < b.depth * 0.5 + 0.65 {
+                        cells[idx_of(gx, gz)] = 0;
+                    }
+                }
+            }
+        }
+
+        // Ensure every building's exterior doorstep cell is explicitly walkable
+        for b in &city.buildings {
+            let gx = (((b.door_x - origin) / cs).floor() as isize).clamp(0, (dim - 1) as isize) as usize;
+            let gz = (((b.door_z - origin) / cs).floor() as isize).clamp(0, (dim - 1) as isize) as usize;
+            if cells[idx_of(gx, gz)] == 0 {
+                cells[idx_of(gx, gz)] = 1;
+            }
+        }
+
+        Self { dim, cell_size: cs, origin, cells }
+    }
+
+    #[inline]
+    pub fn world_to_grid(&self, wx: f32, wz: f32) -> (usize, usize) {
+        let gx = (((wx - self.origin) / self.cell_size).floor() as isize)
+            .clamp(0, (self.dim - 1) as isize) as usize;
+        let gz = (((wz - self.origin) / self.cell_size).floor() as isize)
+            .clamp(0, (self.dim - 1) as isize) as usize;
+        (gx, gz)
+    }
+
+    #[inline]
+    pub fn grid_to_world(&self, gx: usize, gz: usize) -> (f32, f32) {
+        (
+            self.origin + (gx as f32 + 0.5) * self.cell_size,
+            self.origin + (gz as f32 + 0.5) * self.cell_size,
+        )
+    }
+
+    #[inline]
+    pub fn is_walkable(&self, gx: usize, gz: usize) -> bool {
+        self.cells[gz * self.dim + gx] != 0
+    }
+
+    pub fn is_world_walkable(&self, wx: f32, wz: f32) -> bool {
+        let (gx, gz) = self.world_to_grid(wx, wz);
+        self.is_walkable(gx, gz)
+    }
+
+    /// Snap a blocked coordinate to the nearest walkable cell within radius 8 cells.
+    pub fn nearest_walkable(&self, wx: f32, wz: f32) -> Option<(usize, usize)> {
+        let (sx, sz) = self.world_to_grid(wx, wz);
+        if self.is_walkable(sx, sz) {
+            return Some((sx, sz));
+        }
+        for r in 1..=8isize {
+            for dz in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs() != r && dz.abs() != r {
+                        continue;
+                    }
+                    let nx = sx as isize + dx;
+                    let nz = sz as isize + dz;
+                    if nx >= 0 && nx < self.dim as isize && nz >= 0 && nz < self.dim as isize {
+                        if self.is_walkable(nx as usize, nz as usize) {
+                            return Some((nx as usize, nz as usize));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Fast 8-directional A* across the outdoor city street grid (avoids walls, buildings, and river).
+    pub fn find_path(&self, from_x: f32, from_z: f32, to_x: f32, to_z: f32) -> Option<Vec<(f32, f32)>> {
+        let (sx, sz) = self.nearest_walkable(from_x, from_z)?;
+        let (tx, tz) = self.nearest_walkable(to_x, to_z)?;
+        let start = sz * self.dim + sx;
+        let goal = tz * self.dim + tx;
+        if start == goal {
+            return Some(vec![(to_x, to_z)]);
+        }
+
+        let n = self.dim * self.dim;
+        let mut g_score = vec![u32::MAX; n];
+        let mut came_from = vec![u32::MAX; n];
+        let mut heap = BinaryHeap::new();
+
+        let heur = |x: usize, z: usize| -> u32 {
+            let dx = x.abs_diff(tx) as u32;
+            let dz = z.abs_diff(tz) as u32;
+            let diag = dx.min(dz);
+            let straight = dx.max(dz) - diag;
+            diag * 14 + straight * 10
+        };
+
+        g_score[start] = 0;
+        heap.push(AStarNode { f_cost: heur(sx, sz), g_cost: 0, idx: start });
+
+        let dirs: [(isize, isize, u32); 8] = [
+            (1, 0, 10), (-1, 0, 10), (0, 1, 10), (0, -1, 10),
+            (1, 1, 14), (-1, 1, 14), (1, -1, 14), (-1, -1, 14),
+        ];
+
+        let mut expanded = 0usize;
+        let mut found = false;
+        while let Some(AStarNode { g_cost, idx, .. }) = heap.pop() {
+            if idx == goal {
+                found = true;
+                break;
+            }
+            if g_cost > g_score[idx] {
+                continue;
+            }
+            expanded += 1;
+            if expanded > 8500 {
+                break;
+            }
+            let cx = (idx % self.dim) as isize;
+            let cz = (idx / self.dim) as isize;
+
+            for &(dx, dz, base_step) in &dirs {
+                let nx = cx + dx;
+                let nz = cz + dz;
+                if nx < 0 || nx >= self.dim as isize || nz < 0 || nz >= self.dim as isize {
+                    continue;
+                }
+                let ux = nx as usize;
+                let uz = nz as usize;
+                let nidx = uz * self.dim + ux;
+                let cell = self.cells[nidx];
+                if cell == 0 {
+                    continue;
+                }
+                // Prevent diagonal corner-cutting through solid wall corners!
+                if dx != 0 && dz != 0 {
+                    if self.cells[(cz as usize) * self.dim + ux] == 0
+                        || self.cells[uz * self.dim + (cx as usize)] == 0
+                    {
+                        continue;
+                    }
+                }
+                // Road cells cost 1.0x, off-road grass costs 1.5x so NPCs prefer streets & avenues
+                let step_cost = if cell == 1 { base_step } else { (base_step * 3) / 2 };
+                let ng = g_cost.saturating_add(step_cost);
+                if ng < g_score[nidx] {
+                    g_score[nidx] = ng;
+                    came_from[nidx] = idx as u32;
+                    heap.push(AStarNode {
+                        f_cost: ng.saturating_add(heur(ux, uz)),
+                        g_cost: ng,
+                        idx: nidx,
+                    });
+                }
+            }
+        }
+
+        if !found {
+            return None;
+        }
+
+        // Reconstruct and simplify collinear waypoints
+        let mut raw = Vec::new();
+        let mut cur = goal;
+        while cur != start && cur != u32::MAX as usize {
+            raw.push((cur % self.dim, cur / self.dim));
+            let prev = came_from[cur];
+            if prev == u32::MAX {
+                break;
+            }
+            cur = prev as usize;
+        }
+        raw.reverse();
+
+        let mut out = Vec::with_capacity(raw.len() / 2 + 2);
+        let mut last_dir: Option<(isize, isize)> = None;
+        for i in 0..raw.len() {
+            let is_last = i + 1 == raw.len();
+            if i == 0 || is_last {
+                out.push(self.grid_to_world(raw[i].0, raw[i].1));
+                continue;
+            }
+            let dir = (
+                raw[i].0 as isize - raw[i - 1].0 as isize,
+                raw[i].1 as isize - raw[i - 1].1 as isize,
+            );
+            let next_dir = (
+                raw[i + 1].0 as isize - raw[i].0 as isize,
+                raw[i + 1].1 as isize - raw[i].1 as isize,
+            );
+            if Some(dir) != last_dir || dir != next_dir {
+                out.push(self.grid_to_world(raw[i].0, raw[i].1));
+                last_dir = Some(dir);
+            }
+        }
+        // Append exact requested destination if it's walkable
+        if self.is_world_walkable(to_x, to_z) {
+            out.push((to_x, to_z));
+        }
+        Some(out)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildingKind {
@@ -58,10 +393,21 @@ impl BuildingKind {
 
 #[derive(Clone, Debug)]
 pub struct FurnitureProp {
-    pub kind: String, // "table", "bed", "counter", "bookshelf", "hearth", "anvil", "barrel", "bench", "lectern", "crate"
+    pub kind: String,
     pub lx: f32,      // local X inside building
     pub lz: f32,      // local Z inside building
     pub rot_y: f32,
+    pub w: f32,       // collider width (local X)
+    pub d: f32,       // collider depth (local Z)
+    pub solid: bool,  // false for rugs/flat decals
+}
+
+#[derive(Clone, Debug)]
+pub struct Workstation {
+    pub label: String, // e.g. "Hammering hot iron at the anvil"
+    pub lx: f32,       // local standing X
+    pub lz: f32,       // local standing Z
+    pub face_yaw: f32, // local facing radians toward the station
 }
 
 #[derive(Clone, Debug)]
@@ -87,6 +433,28 @@ pub struct Building {
     pub upper_color: [u8; 3],
     pub roof_color: [u8; 3],
     pub props: Vec<FurnitureProp>,
+    pub workstations: Vec<Workstation>,
+}
+
+impl Building {
+    pub fn local_to_world(&self, lx: f32, lz: f32) -> (f32, f32) {
+        let c = self.facing.cos();
+        let s = self.facing.sin();
+        (
+            self.x + lx * c + lz * s,
+            self.z - lx * s + lz * c,
+        )
+    }
+
+    pub fn contains_world(&self, wx: f32, wz: f32) -> bool {
+        let dx = wx - self.x;
+        let dz = wz - self.z;
+        let c = self.facing.cos();
+        let s = self.facing.sin();
+        let lx = dx * c - dz * s;
+        let lz = dx * s + dz * c;
+        lx.abs() < self.width * 0.48 && lz.abs() < self.depth * 0.48
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -149,6 +517,7 @@ pub struct City {
     pub monuments: Vec<CityMonument>,
     pub trees: Vec<TreeProp>,
     pub era_summary: Vec<String>,
+    pub nav: CityNavGrid,
 }
 
 impl City {
@@ -213,6 +582,12 @@ impl City {
             monuments: Vec::new(),
             trees: Vec::new(),
             era_summary: Vec::new(),
+            nav: CityNavGrid {
+                dim: 1,
+                cell_size: NAV_CELL_SIZE,
+                origin: 0.0,
+                cells: vec![1],
+            },
         };
 
         // 1. Road Network: Grand Cross Avenues + Inner Ring + Outer Suburb Lanes
@@ -376,7 +751,7 @@ impl City {
             let door_off = d * 0.5 + 1.6;
             let door_x = x + facing.sin() * door_off;
             let door_z = z + facing.cos() * door_off;
-            let props = generate_interior_props(kind, w, d, rng);
+            let (props, workstations) = generate_interior_props(kind, w, d, rng);
 
             let id = city.buildings.len();
             city.buildings.push(Building {
@@ -401,6 +776,7 @@ impl City {
                 upper_color,
                 roof_color,
                 props,
+                workstations,
             });
             true
         };
@@ -532,13 +908,21 @@ impl City {
             try_place(&mut city, &mut rng, kind, name, dist, era, x, z, w, d, fl, fac, note);
         }
 
-        // 5. Additional Ward Workshops (Era 2–4) so our 400+ citizens have plenty of real jobs
+        // 5. Additional Ward Workshops (Era 2–4) so our 400+ citizens distribute naturally (2–4 per shop)
         let extra_workplaces = [
             (BuildingKind::Smithy, "Ironcrest Forge", "Artisan Quarter", 3),
+            (BuildingKind::Smithy, "Southgate Horseshoe Works", "Outer Suburb", 4),
             (BuildingKind::Bakery, "Millstone Bakery", "Outer Suburb", 4),
+            (BuildingKind::Bakery, "Hearthstone Bakehouse", "River Ward", 4),
             (BuildingKind::Weaver, "Shuttle & Spindle", "Artisan Quarter", 3),
+            (BuildingKind::Weaver, "Linen & Indigo Looms", "Outer Suburb", 4),
             (BuildingKind::Carpenter, "Riverbend Timberworks", "River Ward", 4),
+            (BuildingKind::Carpenter, "Wheelwright's Yard", "Outer Suburb", 4),
+            (BuildingKind::Apothecary, "Belladonna & Sage", "Outer Suburb", 4),
+            (BuildingKind::School, "Market Ward Scriptorium", "Market Ward", 4),
+            (BuildingKind::GuildHall, "Mercers' Counting House", "Market Ward", 3),
             (BuildingKind::Warehouse, "South Wharf Depot", "River Ward", 4),
+            (BuildingKind::Warehouse, "Eastgate Grain Stores", "Outer Suburb", 4),
             (BuildingKind::Tavern, "The Bridgekeeper's Cup", "River Ward", 4),
             (BuildingKind::MarketHall, "Westgate Produce Stalls", "Outer Suburb", 4),
             (BuildingKind::Guardhouse, "Southbridge Watch", "River Ward", 3),
@@ -734,13 +1118,14 @@ impl City {
             }
         }
 
-        // 9. Compile Era Summary for UI & Archives
+        // 9. Compile Era Summary & build 2D A* street navigation grid
         city.era_summary = vec![
             format!("Era 1 (Founding, Y{}): Stone keep, central shrine, and cardinal footpaths laid by {}.", settle.founded_year, culture.name),
             format!("Era 2 (Guild Walls): Inner ring road, stone ramparts, market exchange, and artisan workshops."),
             format!("Era 3 (Upheaval & Rebuilding): {} recorded rebuilds layered newer timber stories onto old stone basements.", settle.rebuild_count),
             format!("Era 4 (Modern City, Y{}): {} enterable buildings across 5 wards, outer farms, and regional caravan trade in {}.", region.current_year, city.buildings.len(), settle.primary_export),
         ];
+        city.nav = CityNavGrid::build(&city);
 
         city
     }
@@ -793,6 +1178,9 @@ impl City {
                 po.push_kv("x", f32_round(p.lx, 100.0));
                 po.push_kv("z", f32_round(p.lz, 100.0));
                 po.push_kv("r", f32_round(p.rot_y, 100.0));
+                po.push_kv("w", f32_round(p.w, 100.0));
+                po.push_kv("d", f32_round(p.d, 100.0));
+                po.push_kv("s", Json::Bool(p.solid));
                 po
             }).collect()));
             o
@@ -889,61 +1277,220 @@ fn palette_for_building(kind: BuildingKind, era: u8, motif: ArchMotif, rng: &mut
     (jitter(base_wall, rng), jitter(upper, rng), jitter(roof, rng))
 }
 
-fn generate_interior_props(kind: BuildingKind, w: f32, d: f32, _rng: &mut Rng) -> Vec<FurnitureProp> {
-    let hw = (w * 0.5 - 1.4).max(1.0);
-    let hd = (d * 0.5 - 1.4).max(1.0);
+fn prop(kind: &str, lx: f32, lz: f32, rot_y: f32, w: f32, d: f32, solid: bool) -> FurnitureProp {
+    FurnitureProp {
+        kind: kind.to_string(),
+        lx,
+        lz,
+        rot_y,
+        w,
+        d,
+        solid,
+    }
+}
+
+fn station(label: &str, lx: f32, lz: f32, face_yaw: f32) -> Workstation {
+    Workstation {
+        label: label.to_string(),
+        lx,
+        lz,
+        face_yaw,
+    }
+}
+
+fn generate_interior_props(kind: BuildingKind, w: f32, d: f32, _rng: &mut Rng) -> (Vec<FurnitureProp>, Vec<Workstation>) {
+    // Usable interior bounds with margin inside exterior walls (keeping door aisle at (0, +d/2) clear!)
+    let hw = (w * 0.5 - 1.15).max(1.6);
+    let hd = (d * 0.5 - 1.15).max(1.6);
+    let pi = std::f32::consts::PI;
+    let hpi = std::f32::consts::FRAC_PI_2;
     let mut p = Vec::new();
+    let mut ws = Vec::new();
+
     match kind {
-        BuildingKind::Archive | BuildingKind::School => {
-            p.push(FurnitureProp { kind: "bookshelf".into(), lx: -hw, lz: -hd, rot_y: 0.0 });
-            p.push(FurnitureProp { kind: "bookshelf".into(), lx: 0.0, lz: -hd, rot_y: 0.0 });
-            p.push(FurnitureProp { kind: "bookshelf".into(), lx: hw, lz: -hd, rot_y: 0.0 });
-            p.push(FurnitureProp { kind: "lectern".into(), lx: 0.0, lz: 0.0, rot_y: 0.0 });
-            p.push(FurnitureProp { kind: "table".into(), lx: -hw * 0.5, lz: hd * 0.35, rot_y: 0.0 });
-            p.push(FurnitureProp { kind: "table".into(), lx: hw * 0.5, lz: hd * 0.35, rot_y: 0.0 });
+        BuildingKind::Smithy => {
+            p.push(prop("forge", 0.0, -hd + 0.15, 0.0, 2.2, 1.3, true));
+            p.push(prop("anvil", -1.1, -0.35, 0.25, 1.0, 0.65, true));
+            p.push(prop("quench_trough", 1.25, -0.45, 0.0, 1.15, 0.65, true));
+            p.push(prop("workbench", hw - 0.1, -0.3, -hpi, 1.9, 0.85, true));
+            p.push(prop("weapon_rack", -hw + 0.05, 0.1, hpi, 1.6, 0.55, true));
+            p.push(prop("coal_bin", -hw + 0.3, -hd + 0.3, 0.0, 1.0, 0.9, true));
+            p.push(prop("barrel", hw - 0.2, hd * 0.45, 0.0, 0.72, 0.72, true));
+            p.push(prop("stool", hw - 1.25, -0.3, 0.0, 0.48, 0.48, true));
+
+            ws.push(station("Stoking the stone forge", 0.0, -hd + 1.35, pi));
+            ws.push(station("Hammering hot iron at the anvil", -1.1, 0.55, pi));
+            ws.push(station("Quenching steel in the trough", 1.25, 0.45, pi));
+            ws.push(station("Fitting blades at the workbench", hw - 1.15, 0.35, hpi));
+        }
+        BuildingKind::Bakery => {
+            p.push(prop("bakery_oven", 0.0, -hd + 0.25, 0.0, 2.3, 1.5, true));
+            p.push(prop("kneading_table", -hw * 0.48, -0.1, 0.0, 1.9, 1.0, true));
+            p.push(prop("counter", hw * 0.45, hd * 0.32, 0.0, 2.2, 0.85, true));
+            p.push(prop("shelf", hw - 0.1, -hd * 0.45, -hpi, 1.6, 0.55, true));
+            p.push(prop("flour_sacks", -hw + 0.25, -hd + 0.35, 0.2, 1.1, 0.9, true));
+            p.push(prop("flour_sacks", -hw + 0.25, hd * 0.48, -0.15, 1.0, 0.85, true));
+            p.push(prop("stool", hw * 0.45, hd * 0.32 - 0.85, 0.0, 0.48, 0.48, true));
+
+            ws.push(station("Baking loaves at the brick oven", 0.0, -hd + 1.55, pi));
+            ws.push(station("Kneading dough at the flour table", -hw * 0.48, 0.85, pi));
+            ws.push(station("Serving warm bread at the counter", hw * 0.45, hd * 0.32 - 0.95, 0.0));
+            ws.push(station("Stacking fresh loaves on the shelf", hw - 1.05, -hd * 0.45, hpi));
+        }
+        BuildingKind::Weaver => {
+            p.push(prop("loom", -hw * 0.52, -hd * 0.55, 0.0, 1.9, 1.0, true));
+            p.push(prop("bench", -hw * 0.52, -hd * 0.55 + 0.95, 0.0, 1.3, 0.45, true));
+            p.push(prop("loom", hw * 0.52, -hd * 0.55, 0.0, 1.9, 1.0, true));
+            p.push(prop("bench", hw * 0.52, -hd * 0.55 + 0.95, 0.0, 1.3, 0.45, true));
+            p.push(prop("spinning_wheel", -hw * 0.58, hd * 0.32, hpi, 0.95, 0.65, true));
+            p.push(prop("stool", -hw * 0.58 + 0.8, hd * 0.32, 0.0, 0.48, 0.48, true));
+            p.push(prop("cloth_rack", hw * 0.62, hd * 0.32, -hpi, 1.7, 0.65, true));
+            p.push(prop("dye_vat", 0.0, -hd + 0.35, 0.0, 1.1, 1.1, true));
+            p.push(prop("rug", 0.0, 0.35, 0.0, 2.2, 2.8, false));
+
+            ws.push(station("Weaving tapestry at the upright loom", -hw * 0.52, -hd * 0.55 + 1.45, pi));
+            ws.push(station("Working the eastern shuttle loom", hw * 0.52, -hd * 0.55 + 1.45, pi));
+            ws.push(station("Spinning wool at the wheel", -hw * 0.58 + 0.95, hd * 0.32, -hpi));
+            ws.push(station("Sorting dyed cloth bolts", hw * 0.62 - 0.95, hd * 0.32, hpi));
+        }
+        BuildingKind::Carpenter => {
+            p.push(prop("workbench", -hw * 0.5, -hd * 0.55, 0.0, 2.2, 0.9, true));
+            p.push(prop("sawhorse", 0.4, -0.25, 0.15, 1.9, 0.75, true));
+            p.push(prop("timber_stack", hw * 0.6, -hd * 0.55, 0.0, 1.8, 1.1, true));
+            p.push(prop("tool_rack", -hw + 0.05, 0.35, hpi, 1.6, 0.5, true));
+            p.push(prop("crate", hw - 0.2, hd * 0.45, 0.2, 0.9, 0.9, true));
+            p.push(prop("stool", -hw * 0.5, -hd * 0.55 + 1.0, 0.0, 0.48, 0.48, true));
+
+            ws.push(station("Planing oak beams at the workbench", -hw * 0.5, -hd * 0.55 + 1.15, pi));
+            ws.push(station("Sawing lumber on the sawhorse", 0.4, 0.7, pi));
+            ws.push(station("Selecting seasoned timber", hw * 0.6, -hd * 0.55 + 1.15, pi));
+            ws.push(station("Sharpening chisels at the tool rack", -hw + 1.0, 0.35, -hpi));
+        }
+        BuildingKind::Apothecary => {
+            p.push(prop("alembic_bench", 0.0, -hd * 0.62, 0.0, 2.2, 0.9, true));
+            p.push(prop("apothecary_cabinet", -hw + 0.08, -hd * 0.1, hpi, 1.9, 0.6, true));
+            p.push(prop("herb_rack", hw - 0.08, -hd * 0.1, -hpi, 1.7, 0.55, true));
+            p.push(prop("counter", hw * 0.38, hd * 0.35, 0.0, 2.0, 0.8, true));
+            p.push(prop("writing_desk", -hw * 0.48, hd * 0.42, 0.0, 1.3, 0.75, true));
+            p.push(prop("chair", -hw * 0.48, hd * 0.42 - 0.78, 0.0, 0.52, 0.52, true));
+
+            ws.push(station("Distilling herbal tonics at the alembic", 0.0, -hd * 0.62 + 1.0, pi));
+            ws.push(station("Measuring roots from the apothecary cabinet", -hw + 1.0, -hd * 0.1, -hpi));
+            ws.push(station("Weighing remedies at the counter", hw * 0.38, hd * 0.35 - 0.9, 0.0));
+            ws.push(station("Checking dried mint bundles", hw - 1.0, -hd * 0.1, hpi));
         }
         BuildingKind::Tavern => {
-            p.push(FurnitureProp { kind: "counter".into(), lx: 0.0, lz: -hd * 0.8, rot_y: 0.0 });
-            p.push(FurnitureProp { kind: "hearth".into(), lx: -hw, lz: -hd * 0.2, rot_y: std::f32::consts::FRAC_PI_2 });
-            p.push(FurnitureProp { kind: "table".into(), lx: -hw * 0.45, lz: hd * 0.3, rot_y: 0.0 });
-            p.push(FurnitureProp { kind: "table".into(), lx: hw * 0.45, lz: hd * 0.3, rot_y: 0.0 });
-            p.push(FurnitureProp { kind: "barrel".into(), lx: hw, lz: -hd * 0.7, rot_y: 0.0 });
+            p.push(prop("bar_counter", 0.35, -hd * 0.62, 0.0, 3.2, 0.85, true));
+            p.push(prop("keg_rack", hw * 0.58, -hd + 0.25, 0.0, 1.8, 0.75, true));
+            p.push(prop("hearth", -hw + 0.1, -hd * 0.35, hpi, 1.5, 0.8, true));
+            p.push(prop("dining_table", -hw * 0.48, hd * 0.28, 0.0, 1.65, 1.0, true));
+            p.push(prop("chair", -hw * 0.48 - 0.95, hd * 0.28, hpi, 0.52, 0.52, true));
+            p.push(prop("chair", -hw * 0.48 + 0.95, hd * 0.28, -hpi, 0.52, 0.52, true));
+            p.push(prop("dining_table", hw * 0.48, hd * 0.28, 0.0, 1.65, 1.0, true));
+            p.push(prop("chair", hw * 0.48 - 0.95, hd * 0.28, hpi, 0.52, 0.52, true));
+            p.push(prop("chair", hw * 0.48 + 0.95, hd * 0.28, -hpi, 0.52, 0.52, true));
+            p.push(prop("stool", -0.5, -hd * 0.62 + 0.95, 0.0, 0.48, 0.48, true));
+            p.push(prop("stool", 0.6, -hd * 0.62 + 0.95, 0.0, 0.48, 0.48, true));
+            p.push(prop("rug", 0.0, 0.15, 0.0, 2.4, 3.0, false));
+
+            ws.push(station("Pouring spiced ale at the taproom bar", 0.35, -hd * 0.62 - 0.85, 0.0));
+            ws.push(station("Tending the roaring tavern hearth", -hw + 1.15, -hd * 0.35, -hpi));
+            ws.push(station("Clearing mugs at the western table", -hw * 0.48, hd * 0.28 - 0.95, 0.0));
+            ws.push(station("Tapping a fresh ale keg", hw * 0.58, -hd + 1.1, pi));
         }
-        BuildingKind::Smithy => {
-            p.push(FurnitureProp { kind: "hearth".into(), lx: 0.0, lz: -hd, rot_y: 0.0 });
-            p.push(FurnitureProp { kind: "anvil".into(), lx: 0.0, lz: -0.2, rot_y: 0.3 });
-            p.push(FurnitureProp { kind: "barrel".into(), lx: hw, lz: -hd * 0.4, rot_y: 0.0 });
-            p.push(FurnitureProp { kind: "crate".into(), lx: -hw, lz: hd * 0.3, rot_y: 0.0 });
+        BuildingKind::Archive | BuildingKind::School => {
+            p.push(prop("bookshelf", -hw * 0.55, -hd + 0.1, 0.0, 2.0, 0.55, true));
+            p.push(prop("bookshelf", hw * 0.55, -hd + 0.1, 0.0, 2.0, 0.55, true));
+            p.push(prop("bookshelf", -hw + 0.1, -0.2, hpi, 2.2, 0.55, true));
+            p.push(prop("bookshelf", hw - 0.1, -0.2, -hpi, 2.2, 0.55, true));
+            p.push(prop("lectern", 0.0, -0.65, 0.0, 0.95, 0.75, true));
+            p.push(prop("writing_desk", -hw * 0.46, hd * 0.36, 0.0, 1.5, 0.8, true));
+            p.push(prop("chair", -hw * 0.46, hd * 0.36 - 0.8, 0.0, 0.52, 0.52, true));
+            p.push(prop("writing_desk", hw * 0.46, hd * 0.36, 0.0, 1.5, 0.8, true));
+            p.push(prop("chair", hw * 0.46, hd * 0.36 - 0.8, 0.0, 0.52, 0.52, true));
+            p.push(prop("rug", 0.0, 0.1, 0.0, 2.4, 3.8, false));
+
+            ws.push(station("Reading illuminated chronicles at the lectern", 0.0, 0.25, pi));
+            ws.push(station("Cataloging scrolls in the west stacks", -hw + 1.0, -0.2, -hpi));
+            ws.push(station("Transcribing civic rolls at the desk", -hw * 0.46, hd * 0.36 - 1.15, 0.0));
+            ws.push(station("Indexing family lineages in the east stacks", hw - 1.0, -0.2, hpi));
         }
-        BuildingKind::Bakery | BuildingKind::Apothecary | BuildingKind::MarketHall | BuildingKind::Weaver => {
-            p.push(FurnitureProp { kind: "counter".into(), lx: 0.0, lz: -hd * 0.4, rot_y: 0.0 });
-            p.push(FurnitureProp { kind: "bookshelf".into(), lx: -hw, lz: -hd, rot_y: 0.0 });
-            p.push(FurnitureProp { kind: "crate".into(), lx: hw, lz: -hd * 0.6, rot_y: 0.0 });
-            p.push(FurnitureProp { kind: "barrel".into(), lx: hw, lz: hd * 0.2, rot_y: 0.0 });
+        BuildingKind::MarketHall => {
+            p.push(prop("market_stall", -hw * 0.55, -hd * 0.48, 0.0, 2.3, 1.15, true));
+            p.push(prop("market_stall", hw * 0.55, -hd * 0.48, 0.0, 2.3, 1.15, true));
+            p.push(prop("market_stall", -hw * 0.55, hd * 0.25, 0.0, 2.2, 1.1, true));
+            p.push(prop("counter", hw * 0.52, hd * 0.25, 0.0, 2.0, 0.85, true));
+            p.push(prop("chair", hw * 0.52, hd * 0.25 - 0.85, 0.0, 0.52, 0.52, true));
+            p.push(prop("flour_sacks", 0.0, -hd + 0.3, 0.0, 1.1, 0.9, true));
+            p.push(prop("barrel", hw - 0.2, -0.1, 0.0, 0.72, 0.72, true));
+
+            ws.push(station("Tending the grain & spice stall", -hw * 0.55, -hd * 0.48 - 1.0, 0.0));
+            ws.push(station("Displaying regional exports", hw * 0.55, -hd * 0.48 - 1.0, 0.0));
+            ws.push(station("Weighing silver tolls at the exchange", hw * 0.52, hd * 0.25 - 1.0, 0.0));
+            ws.push(station("Inspecting caravan produce", -hw * 0.55, hd * 0.25 + 1.05, pi));
         }
-        BuildingKind::Warehouse | BuildingKind::Carpenter => {
-            p.push(FurnitureProp { kind: "crate".into(), lx: -hw * 0.6, lz: -hd * 0.6, rot_y: 0.2 });
-            p.push(FurnitureProp { kind: "crate".into(), lx: hw * 0.6, lz: -hd * 0.5, rot_y: -0.1 });
-            p.push(FurnitureProp { kind: "barrel".into(), lx: -hw * 0.6, lz: hd * 0.2, rot_y: 0.0 });
-            p.push(FurnitureProp { kind: "table".into(), lx: hw * 0.4, lz: hd * 0.3, rot_y: 0.0 });
+        BuildingKind::Keep | BuildingKind::GuildHall => {
+            p.push(prop("council_table", 0.0, -0.15, 0.0, 2.1, 3.2, true));
+            p.push(prop("chair", -1.45, -0.9, hpi, 0.55, 0.55, true));
+            p.push(prop("chair", -1.45, 0.6, hpi, 0.55, 0.55, true));
+            p.push(prop("chair", 1.45, -0.9, -hpi, 0.55, 0.55, true));
+            p.push(prop("chair", 1.45, 0.6, -hpi, 0.55, 0.55, true));
+            p.push(prop("hearth", 0.0, -hd + 0.15, 0.0, 1.9, 0.85, true));
+            p.push(prop("bookshelf", -hw + 0.1, -hd * 0.45, hpi, 2.0, 0.55, true));
+            p.push(prop("writing_desk", hw - 0.45, -hd * 0.45, -hpi, 1.5, 0.8, true));
+            p.push(prop("rug", 0.0, -0.15, 0.0, 3.6, 4.6, false));
+
+            ws.push(station("Reviewing charters at the council table", -1.9, -0.9, hpi));
+            ws.push(station("Auditing guild ledgers at the desk", hw - 1.35, -hd * 0.45, hpi));
+            ws.push(station("Conferring by the great hearth", 0.0, -hd + 1.35, pi));
+            ws.push(station("Consulting civic seals in the shelves", -hw + 1.05, -hd * 0.45, -hpi));
         }
-        BuildingKind::Keep | BuildingKind::GuildHall | BuildingKind::Guardhouse => {
-            p.push(FurnitureProp { kind: "table".into(), lx: 0.0, lz: -hd * 0.3, rot_y: 0.0 });
-            p.push(FurnitureProp { kind: "hearth".into(), lx: 0.0, lz: -hd, rot_y: 0.0 });
-            p.push(FurnitureProp { kind: "bookshelf".into(), lx: -hw, lz: -hd * 0.4, rot_y: std::f32::consts::FRAC_PI_2 });
-            p.push(FurnitureProp { kind: "bench".into(), lx: hw * 0.6, lz: hd * 0.3, rot_y: 0.0 });
+        BuildingKind::Guardhouse => {
+            p.push(prop("weapon_rack", -hw + 0.1, -hd * 0.35, hpi, 1.8, 0.6, true));
+            p.push(prop("writing_desk", 0.0, -hd * 0.58, 0.0, 1.8, 0.85, true));
+            p.push(prop("chair", 0.0, -hd * 0.58 - 0.85, 0.0, 0.52, 0.52, true));
+            p.push(prop("dining_table", hw * 0.46, hd * 0.25, 0.0, 1.5, 1.0, true));
+            p.push(prop("stool", hw * 0.46 - 0.9, hd * 0.25, 0.0, 0.48, 0.48, true));
+            p.push(prop("hearth", -hw + 0.1, hd * 0.35, hpi, 1.4, 0.8, true));
+
+            ws.push(station("Logging gate watches at the duty desk", 0.0, -hd * 0.58 - 1.05, 0.0));
+            ws.push(station("Inspecting halberds at the weapon rack", -hw + 1.0, -hd * 0.35, -hpi));
+            ws.push(station("Reviewing ward patrol maps", hw * 0.46, hd * 0.25 - 0.95, 0.0));
+        }
+        BuildingKind::Warehouse => {
+            p.push(prop("crate", -hw * 0.62, -hd * 0.55, 0.1, 1.2, 1.2, true));
+            p.push(prop("crate", -hw * 0.62, -hd * 0.05, -0.05, 1.1, 1.1, true));
+            p.push(prop("timber_stack", hw * 0.55, -hd * 0.52, 0.0, 1.9, 1.1, true));
+            p.push(prop("barrel", -hw * 0.58, hd * 0.42, 0.0, 0.78, 0.78, true));
+            p.push(prop("flour_sacks", 0.0, -hd * 0.58, 0.15, 1.2, 0.95, true));
+            p.push(prop("writing_desk", hw * 0.52, hd * 0.35, 0.0, 1.4, 0.75, true));
+            p.push(prop("stool", hw * 0.52, hd * 0.35 - 0.8, 0.0, 0.48, 0.48, true));
+
+            ws.push(station("Tallying caravan manifests at the desk", hw * 0.52, hd * 0.35 - 0.95, 0.0));
+            ws.push(station("Checking bonded trade crates", -hw * 0.62 + 1.1, -hd * 0.3, -hpi));
+            ws.push(station("Stacking salt barrels and grain sacks", 0.0, -hd * 0.58 + 1.05, pi));
         }
         BuildingKind::Ruin => {
-            p.push(FurnitureProp { kind: "crate".into(), lx: -hw * 0.4, lz: -hd * 0.4, rot_y: 0.6 });
+            p.push(prop("rubble_pile", -hw * 0.5, -hd * 0.45, 0.4, 1.5, 1.3, true));
+            p.push(prop("ancient_altar", 0.0, -0.3, 0.0, 1.4, 0.9, true));
+            p.push(prop("rubble_pile", hw * 0.52, hd * 0.3, -0.3, 1.3, 1.1, true));
+            ws.push(station("Inspecting ancient carvings", 0.0, 0.75, pi));
         }
         BuildingKind::House | BuildingKind::Farmhouse => {
-            p.push(FurnitureProp { kind: "hearth".into(), lx: 0.0, lz: -hd, rot_y: 0.0 });
-            p.push(FurnitureProp { kind: "table".into(), lx: -hw * 0.35, lz: 0.0, rot_y: 0.0 });
-            p.push(FurnitureProp { kind: "bed".into(), lx: hw * 0.65, lz: -hd * 0.45, rot_y: 0.0 });
-            p.push(FurnitureProp { kind: "crate".into(), lx: -hw * 0.7, lz: hd * 0.4, rot_y: 0.0 });
+            p.push(prop("hearth", 0.0, -hd + 0.12, 0.0, 1.4, 0.75, true));
+            p.push(prop("bed", hw * 0.58, -hd * 0.38, 0.0, 1.25, 2.0, true));
+            p.push(prop("dining_table", -hw * 0.48, 0.1, 0.0, 1.45, 0.95, true));
+            p.push(prop("chair", -hw * 0.48, -0.78, 0.0, 0.5, 0.5, true));
+            p.push(prop("chair", -hw * 0.48, 0.98, pi, 0.5, 0.5, true));
+            p.push(prop("wardrobe", -hw + 0.12, -hd * 0.52, hpi, 1.15, 0.55, true));
+            p.push(prop("rug", 0.0, 0.25, 0.0, 2.0, 2.2, false));
+
+            ws.push(station("Warming by the home hearth", 0.0, -hd + 1.15, pi));
+            ws.push(station("Eating at the household table", -hw * 0.48 + 1.1, 0.1, -hpi));
+            ws.push(station("Resting at home", hw * 0.58 - 1.1, -hd * 0.38, hpi));
         }
     }
-    p
+    (p, ws)
 }
 
 #[cfg(test)]
@@ -961,5 +1508,12 @@ mod tests {
         assert!(city.buildings.iter().any(|b| b.kind == BuildingKind::Archive));
         assert!(city.buildings.iter().any(|b| b.kind == BuildingKind::Tavern));
         assert!(city.buildings.iter().all(|b| !b.props.is_empty()));
+
+        // Verify A* street pathing routes cleanly from outside North Gate into Central Plaza without hitting walls!
+        let path = city.nav.find_path(city.spawn_x, city.spawn_z, 0.0, 10.0);
+        assert!(path.is_some(), "expected walkable A* path from North Gate to Plaza");
+        for &(px, pz) in path.as_ref().unwrap() {
+            assert!(city.nav.is_world_walkable(px, pz), "A* waypoint ({px},{pz}) landed in blocked cell");
+        }
     }
 }

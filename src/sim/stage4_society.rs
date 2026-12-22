@@ -243,35 +243,77 @@ impl Society {
             .filter(|b| b.kind.is_residence())
             .map(|b| b.id)
             .collect();
-        let workplaces: Vec<(usize, BuildingKind)> = city
+        let workplaces: Vec<(usize, BuildingKind, usize)> = city
             .buildings
             .iter()
             .filter(|b| b.kind.is_workplace())
-            .map(|b| (b.id, b.kind))
+            .map(|b| (b.id, b.kind, b.workstations.len().max(2)))
             .collect();
 
-        let pick_workplace = |prof: Profession, rng: &mut Rng| -> Option<usize> {
+        // Pick the least-crowded matching workplace (capped to station capacity so shops stay 2–4 workers!)
+        let pick_workplace = |prof: Profession, citizens_so_far: &[Citizen], rng: &mut Rng| -> Option<usize> {
             if matches!(prof, Profession::Child | Profession::Elder) {
                 return None;
             }
             let pref = prof.preferred_building();
-            let matching: Vec<usize> = workplaces
+            let mut candidates: Vec<(usize, usize, usize)> = workplaces
                 .iter()
-                .filter(|&&(_, k)| k == pref)
-                .map(|&(id, _)| id)
+                .filter(|&&(_, k, _)| k == pref)
+                .map(|&(id, _, cap)| {
+                    let count = citizens_so_far
+                        .iter()
+                        .filter(|c| c.is_alive() && c.workplace_id == Some(id))
+                        .count();
+                    (id, count, cap)
+                })
                 .collect();
-            if let Some(&id) = rng.choose(&matching) {
-                Some(id)
-            } else {
-                workplaces.first().map(|&(id, _)| id)
+            if candidates.is_empty() {
+                return None;
             }
+            candidates.sort_by_key(|&(_, count, _)| count);
+            let min_count = candidates[0].1;
+            let best_cap = candidates[0].2;
+            // Allow at most `cap` (workstations.len(), i.e. 3–4) active workers per building
+            if min_count >= best_cap {
+                // Overflow cleanly into outdoor/civic duties (Warehouse / Market / Farm) if room exists
+                let mut fallback: Vec<(usize, usize)> = workplaces
+                    .iter()
+                    .filter(|&&(_, k, _)| matches!(k, BuildingKind::Farmhouse | BuildingKind::Warehouse | BuildingKind::MarketHall | BuildingKind::Guardhouse))
+                    .map(|&(id, _, _)| {
+                        let count = citizens_so_far
+                            .iter()
+                            .filter(|c| c.is_alive() && c.workplace_id == Some(id))
+                            .count();
+                        (id, count)
+                    })
+                    .collect();
+                fallback.sort_by_key(|&(_, c)| c);
+                return fallback.first().map(|&(id, _)| id);
+            }
+            let tied: Vec<usize> = candidates
+                .iter()
+                .filter(|&&(_, c, _)| c == min_count)
+                .map(|&(id, _, _)| id)
+                .collect();
+            rng.choose(&tied).copied()
         };
 
+        // Weighted medieval workforce distribution: abundant farmers, laborers, artisans, guards; scarce stewards/guildmasters/archivists
         let adult_profs = [
-            Profession::Blacksmith, Profession::Baker, Profession::Weaver, Profession::Carpenter,
-            Profession::Apothecary, Profession::Merchant, Profession::Tavernkeeper, Profession::Guard,
-            Profession::Archivist, Profession::Scribe, Profession::Farmer, Profession::Farmer,
-            Profession::Laborer, Profession::Laborer, Profession::Guildmaster, Profession::Steward,
+            Profession::Farmer, Profession::Farmer, Profession::Farmer, Profession::Farmer,
+            Profession::Laborer, Profession::Laborer, Profession::Laborer, Profession::Laborer,
+            Profession::Guard, Profession::Guard, Profession::Guard,
+            Profession::Merchant, Profession::Merchant, Profession::Merchant,
+            Profession::Blacksmith, Profession::Blacksmith,
+            Profession::Baker, Profession::Baker,
+            Profession::Weaver, Profession::Weaver,
+            Profession::Carpenter, Profession::Carpenter,
+            Profession::Tavernkeeper, Profession::Tavernkeeper,
+            Profession::Apothecary,
+            Profession::Scribe,
+            Profession::Archivist,
+            Profession::Guildmaster,
+            Profession::Steward,
         ];
 
         let mut citizens: Vec<Citizen> = Vec::with_capacity(1400);
@@ -303,7 +345,7 @@ impl Society {
                 education: if rng.chance(0.4) { Education::Apprenticed } else if rng.chance(0.25) { Education::Scriptorium } else { Education::None },
                 profession: prof_a,
                 home_id,
-                workplace_id: pick_workplace(prof_a, &mut rng),
+                workplace_id: pick_workplace(prof_a, &citizens, &mut rng),
                 parents: None,
                 spouse_id: Some(id_b),
                 children: Vec::new(),
@@ -331,7 +373,7 @@ impl Society {
                 education: if rng.chance(0.45) { Education::Apprenticed } else if rng.chance(0.3) { Education::Scriptorium } else { Education::None },
                 profession: prof_b,
                 home_id,
-                workplace_id: pick_workplace(prof_b, &mut rng),
+                workplace_id: pick_workplace(prof_b, &citizens, &mut rng),
                 parents: None,
                 spouse_id: Some(id_a),
                 children: Vec::new(),
@@ -441,17 +483,17 @@ impl Society {
                         .parents
                         .map(|(p1, _)| citizens[p1].profession)
                         .filter(|p| !matches!(p, Profession::Child | Profession::Elder));
-                    let prof = if matches!(citizens[i].education, Education::Scholar) {
+                    let prof = if matches!(citizens[i].education, Education::Scholar) && rng.chance(0.45) {
                         *rng.choose(&[Profession::Archivist, Profession::Scribe, Profession::Apothecary]).unwrap()
-                    } else if matches!(citizens[i].education, Education::Scriptorium) && rng.chance(0.55) {
+                    } else if matches!(citizens[i].education, Education::Scriptorium) && rng.chance(0.35) {
                         *rng.choose(&[Profession::Scribe, Profession::Merchant, Profession::Steward, Profession::Apothecary, Profession::Guildmaster]).unwrap()
                     } else if let Some(pp) = parent_prof {
-                        if rng.chance(0.45) { pp } else { *rng.choose(&adult_profs).unwrap() }
+                        if rng.chance(0.32) { pp } else { *rng.choose(&adult_profs).unwrap() }
                     } else {
                         *rng.choose(&adult_profs).unwrap()
                     };
                     citizens[i].profession = prof;
-                    citizens[i].workplace_id = pick_workplace(prof, &mut rng);
+                    citizens[i].workplace_id = pick_workplace(prof, &citizens, &mut rng);
                     citizens[i].cloak_color = cloak_color_for_prof(prof, &mut rng);
                     let wname = citizens[i]
                         .workplace_id
@@ -464,6 +506,7 @@ impl Society {
                 } else if age == 64 && citizens[i].profession != Profession::Elder {
                     let old_prof = citizens[i].profession.as_str();
                     citizens[i].profession = Profession::Elder;
+                    citizens[i].workplace_id = None; // Retirees no longer crowd their former workplace!
                     citizens[i].biography.push(LifeEvent {
                         year,
                         text: format!("Retired after decades as {} {old_prof}.", indef_article(old_prof)),
@@ -619,7 +662,7 @@ impl Society {
                     education: if rng.chance(0.5) { Education::Apprenticed } else { Education::None },
                     profession: prof,
                     home_id,
-                    workplace_id: pick_workplace(prof, &mut rng),
+                    workplace_id: pick_workplace(prof, &citizens, &mut rng),
                     parents: None,
                     spouse_id: None,
                     children: Vec::new(),

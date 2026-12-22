@@ -232,6 +232,14 @@ fn handle_api(stream: &mut TcpStream, req: &HttpRequest, state: &AppState) -> st
                 write_json(stream, "404 Not Found", "[]")
             }
         }
+        ("GET", "/api/navlog") => {
+            let w = state.world.read().unwrap();
+            if let Some(ref live) = w.live {
+                write_json(stream, "200 OK", &live.nav_log_json().encode())
+            } else {
+                write_json(stream, "404 Not Found", "{\"error\":\"Live world not active\"}")
+            }
+        }
         ("GET", "/api/citizen") => {
             let cid = req
                 .query
