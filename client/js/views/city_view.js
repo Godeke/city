@@ -51,10 +51,12 @@ export class CityView {
     this.lastMouse = { x: 0, y: 0 };
     this.lastMoveSent = 0;
 
-    // Live entities
+    // Live entities & physics colliders
     this.npcMap = new Map();       // citizen_id -> { group, targetPos, curPos, yaw, meta }
     this.remotePlayers = new Map();// player_id -> { group, targetPos, curPos }
     this.buildingInteriors = new Map(); // building_id -> THREE.Group (proximity-streamed!)
+    this.obbColliders = [];        // { cx, cz, hx, hz, cos, sin, br }
+    this.circleColliders = [];     // { cx, cz, r }
     this.currentBuilding = null;
     this.nearestInteract = null;
     this.minuteOfDay = 540;
@@ -66,6 +68,116 @@ export class CityView {
     this.buildMonumentsAndTrees();
     this.buildLocalPlayerAvatar();
     this.bindInputs();
+
+    // Ensure initial spawn is collision-free and seated on walkable ground
+    const resolved = this.resolveCollisions(this.playerPos.x, this.playerPos.z, 0.42);
+    this.playerPos.set(resolved.x, this.walkableHeight(resolved.x, resolved.z), resolved.z);
+    this.playerMesh.position.copy(this.playerPos);
+  }
+
+  addObbCollider(cx, cz, width, depth, rotY) {
+    const hx = width * 0.5;
+    const hz = depth * 0.5;
+    this.obbColliders.push({
+      cx,
+      cz,
+      hx,
+      hz,
+      cos: Math.cos(rotY),
+      sin: Math.sin(rotY),
+      br: Math.hypot(hx, hz) + 0.8,
+    });
+  }
+
+  addCircleCollider(cx, cz, r) {
+    this.circleColliders.push({ cx, cz, r });
+  }
+
+  walkableHeight(x, z) {
+    // Stone bridge deck across river on South Avenue
+    if (this.city.has_river && Math.abs(x) <= 4.7) {
+      const dist = Math.abs(z - this.city.river_z_offset);
+      if (dist <= 13.0) {
+        const ramp = dist > 10.5 ? (13.0 - dist) / 2.5 : 1.0;
+        const base = this.terrainHeight(x, z);
+        return Math.max(base, base + (0.76 - base) * ramp);
+      }
+    }
+    const base = this.terrainHeight(x, z);
+    if (this.currentBuilding) {
+      return Math.max(base, this.currentBuilding.y + 0.14);
+    }
+    return base;
+  }
+
+  resolveCollisions(x, z, radius = 0.42) {
+    let px = Math.max(-210, Math.min(210, x));
+    let pz = Math.max(-210, Math.min(210, z));
+
+    for (let iter = 0; iter < 3; iter++) {
+      // Circle vs Oriented Bounding Box (building walls, ramparts, gate pillars)
+      for (const b of this.obbColliders) {
+        const dx = px - b.cx;
+        const dz = pz - b.cz;
+        if (Math.abs(dx) > b.br || Math.abs(dz) > b.br) continue;
+
+        // World -> Box local (inverse of Three.js Y rotation)
+        const lx = dx * b.cos - dz * b.sin;
+        const lz = dx * b.sin + dz * b.cos;
+
+        const clx = Math.max(-b.hx, Math.min(b.hx, lx));
+        const clz = Math.max(-b.hz, Math.min(b.hz, lz));
+        const dlx = lx - clx;
+        const dlz = lz - clz;
+        const d2 = dlx * dlx + dlz * dlz;
+
+        if (d2 >= radius * radius) continue;
+
+        let pushLx = 0, pushLz = 0;
+        if (d2 > 1e-8) {
+          const dist = Math.sqrt(d2);
+          const pen = radius - dist;
+          pushLx = (dlx / dist) * pen;
+          pushLz = (dlz / dist) * pen;
+        } else {
+          // Inside box: push out along shallowest axis
+          const penX = b.hx - Math.abs(lx) + radius;
+          const penZ = b.hz - Math.abs(lz) + radius;
+          if (penX < penZ) {
+            pushLx = lx >= 0 ? penX : -penX;
+          } else {
+            pushLz = lz >= 0 ? penZ : -penZ;
+          }
+        }
+        // Local push -> World push
+        px += pushLx * b.cos + pushLz * b.sin;
+        pz += -pushLx * b.sin + pushLz * b.cos;
+      }
+
+      // Circle vs Circle (watchtowers, monuments, tree trunks)
+      for (const c of this.circleColliders) {
+        const dx = px - c.cx;
+        const dz = pz - c.cz;
+        const minR = c.r + radius;
+        const d2 = dx * dx + dz * dz;
+        if (d2 < minR * minR) {
+          const dist = Math.sqrt(d2) || 0.001;
+          const pen = minR - dist;
+          px += (dx / dist) * pen;
+          pz += (dz / dist) * pen;
+        }
+      }
+
+      // Riverbank barrier (allow crossing cleanly across the South Avenue stone bridge)
+      if (this.city.has_river && Math.abs(px) > 4.2) {
+        const rz = this.city.river_z_offset + Math.sin(px * 0.022) * 14.0;
+        const dz = pz - rz;
+        if (Math.abs(dz) < 9.2) {
+          pz = rz + (dz >= 0 ? 9.2 : -9.2);
+        }
+      }
+    }
+    return { x: Math.max(-210, Math.min(210, px)), z: Math.max(-210, Math.min(210, pz)) };
   }
 
   terrainHeight(x, z) {
@@ -154,30 +266,78 @@ export class CityView {
       this.scene.add(bridge);
     }
 
-    // Central cobblestone plaza disc
+    // Central cobblestone plaza (terrain-conforming disc so its rim hugs the core hill!)
+    const plazaGeo = new THREE.PlaneGeometry(32, 32, 16, 16);
+    plazaGeo.rotateX(-Math.PI / 2);
+    const pp = plazaGeo.attributes.position;
+    for (let i = 0; i < pp.count; i++) {
+      const vx = pp.getX(i);
+      const vz = pp.getZ(i);
+      const r = Math.hypot(vx, vz);
+      if (r > 16) {
+        pp.setX(i, (vx / r) * 16);
+        pp.setZ(i, (vz / r) * 16);
+      }
+      pp.setY(i, this.terrainHeight(pp.getX(i), pp.getZ(i)) + 0.06);
+    }
+    plazaGeo.computeVertexNormals();
     const plaza = new THREE.Mesh(
-      new THREE.CylinderGeometry(16, 16.5, 0.16, 24),
+      plazaGeo,
       new THREE.MeshStandardMaterial({ color: 0x7b7569, roughness: 0.92 })
     );
-    plaza.position.set(0, this.terrainHeight(0, 0) + 0.04, 0);
     this.scene.add(plaza);
   }
 
+  buildTerrainRibbonRoad(r, mat) {
+    const dx = r.x2 - r.x1;
+    const dz = r.z2 - r.z1;
+    const len = Math.hypot(dx, dz);
+    if (len < 0.5) return;
+    const steps = Math.max(4, Math.ceil(len / 3.5));
+    // Perpendicular unit vector on XZ plane
+    const px = -dz / len;
+    const pz = dx / len;
+    const hw = r.w * 0.5;
+
+    const verts = [];
+    const indices = [];
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const cx = r.x1 + dx * t;
+      const cz = r.z1 + dz * t;
+      const lx = cx - px * hw, lz = cz - pz * hw;
+      const rx = cx + px * hw, rz = cz + pz * hw;
+      // Lift smoothly across river bridge deck if road crosses the South Avenue bridge
+      const sampleY = (sx, sz) => {
+        if (this.city.has_river && Math.abs(sx) <= 4.7 && Math.abs(sz - this.city.river_z_offset) <= 13.0) {
+          return Math.max(this.terrainHeight(sx, sz), 0.78);
+        }
+        return this.terrainHeight(sx, sz) + 0.07;
+      };
+      verts.push(lx, sampleY(lx, lz), lz);
+      verts.push(rx, sampleY(rx, rz), rz);
+      if (i < steps) {
+        const a = i * 2;
+        const b = a + 1;
+        const c = a + 2;
+        const d = a + 3;
+        indices.push(a, b, c, b, d, c);
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+    geo.setIndex(indices);
+    geo.computeVertexNormals();
+    const mesh = new THREE.Mesh(geo, mat);
+    this.scene.add(mesh);
+  }
+
   buildRoadsAndWalls() {
-    const pavedMat = new THREE.MeshStandardMaterial({ color: 0x6f6a60, roughness: 0.92 });
-    const dirtMat = new THREE.MeshStandardMaterial({ color: 0x7a6950, roughness: 0.95 });
+    const pavedMat = new THREE.MeshStandardMaterial({ color: 0x6f6a60, roughness: 0.92, side: THREE.DoubleSide });
+    const dirtMat = new THREE.MeshStandardMaterial({ color: 0x7a6950, roughness: 0.95, side: THREE.DoubleSide });
 
     for (const r of this.city.roads) {
-      const dx = r.x2 - r.x1;
-      const dz = r.z2 - r.z1;
-      const len = Math.hypot(dx, dz);
-      const mx = (r.x1 + r.x2) * 0.5;
-      const mz = (r.z1 + r.z2) * 0.5;
-      const my = Math.max(0.05, this.terrainHeight(mx, mz) + 0.05);
-      const mesh = new THREE.Mesh(new THREE.BoxGeometry(r.w, 0.12, len), r.paved ? pavedMat : dirtMat);
-      mesh.position.set(mx, my, mz);
-      mesh.rotation.y = Math.atan2(dx, dz);
-      this.scene.add(mesh);
+      this.buildTerrainRibbonRoad(r, r.paved ? pavedMat : dirtMat);
     }
 
     const wallMat = new THREE.MeshStandardMaterial({ color: 0x848078, flatShading: true, roughness: 0.9 });
@@ -196,16 +356,22 @@ export class CityView {
         const leftLen = Math.max(1, (len - 10) * 0.5);
         for (const side of [-1, 1]) {
           const offset = side * (5 + leftLen * 0.5);
+          const sx = mx + Math.sin(ang) * offset;
+          const sz = mz + Math.cos(ang) * offset;
           const seg = new THREE.Mesh(new THREE.BoxGeometry(2.4, w.h, leftLen), wallMat);
-          seg.position.set(mx + Math.sin(ang) * offset, my + w.h * 0.5, mz + Math.cos(ang) * offset);
+          seg.position.set(sx, my + w.h * 0.5, sz);
           seg.rotation.y = ang;
           this.scene.add(seg);
+          this.addObbCollider(sx, sz, 2.4, leftLen, ang);
 
-          const pillar = new THREE.Mesh(new THREE.BoxGeometry(3.4, w.h + 2.4, 3.4), towerMat);
           const pOff = side * 5.6;
-          pillar.position.set(mx + Math.sin(ang) * pOff, my + (w.h + 2.4) * 0.5, mz + Math.cos(ang) * pOff);
+          const px = mx + Math.sin(ang) * pOff;
+          const pz = mz + Math.cos(ang) * pOff;
+          const pillar = new THREE.Mesh(new THREE.BoxGeometry(3.4, w.h + 2.4, 3.4), towerMat);
+          pillar.position.set(px, my + (w.h + 2.4) * 0.5, pz);
           pillar.rotation.y = ang;
           this.scene.add(pillar);
+          this.addObbCollider(px, pz, 3.4, 3.4, ang);
         }
         const lintel = new THREE.Mesh(new THREE.BoxGeometry(2.6, 1.8, 12.2), towerMat);
         lintel.position.set(mx, my + w.h + 0.6, mz);
@@ -216,11 +382,13 @@ export class CityView {
         seg.position.set(mx, my + w.h * 0.5, mz);
         seg.rotation.y = ang;
         this.scene.add(seg);
+        this.addObbCollider(mx, mz, 2.4, len + 0.6, ang);
 
         // Corner watchtower
         const tower = new THREE.Mesh(new THREE.CylinderGeometry(2.2, 2.5, w.h + 2.2, 6), towerMat);
         tower.position.set(w.x1, this.terrainHeight(w.x1, w.z1) + (w.h + 2.2) * 0.5, w.z1);
         this.scene.add(tower);
+        this.addCircleCollider(w.x1, w.z1, 2.45);
       }
     }
   }
@@ -344,6 +512,20 @@ export class CityView {
         grp.add(sign);
       }
 
+      // Register solid OBB colliders for all 5 wall pieces (leaving the 1.9m front doorway open!)
+      const bCos = Math.cos(b.facing);
+      const bSin = Math.sin(b.facing);
+      const addWallPart = (lx, lz, pw, pd) => {
+        const wx = b.x + lx * bCos + lz * bSin;
+        const wz = b.z - lx * bSin + lz * bCos;
+        this.addObbCollider(wx, wz, pw, pd, b.facing);
+      };
+      addWallPart(0, -d * 0.5 + wallThick * 0.5, w, wallThick);
+      addWallPart(-w * 0.5 + wallThick * 0.5, 0, wallThick, d);
+      addWallPart(w * 0.5 - wallThick * 0.5, 0, wallThick, d);
+      addWallPart(-w * 0.5 + sideW * 0.5, d * 0.5 - wallThick * 0.5, sideW, wallThick);
+      addWallPart(w * 0.5 - sideW * 0.5, d * 0.5 - wallThick * 0.5, sideW, wallThick);
+
       this.scene.add(grp);
       b._group = grp;
     }
@@ -416,11 +598,11 @@ export class CityView {
         b._group.remove(ig);
         this.buildingInteriors.delete(b.id);
       }
-      // Check if player is physically inside this building's footprint
+      // Check if player is physically inside this building's footprint (exact inverse Y rotation)
       const dx = px - b.x;
       const dz = pz - b.z;
-      const cos = Math.cos(-b.facing);
-      const sin = Math.sin(-b.facing);
+      const cos = Math.cos(b.facing);
+      const sin = Math.sin(b.facing);
       const lx = dx * cos - dz * sin;
       const lz = dx * sin + dz * cos;
       if (Math.abs(lx) < b.w * 0.48 && Math.abs(lz) < b.d * 0.48) {
@@ -446,6 +628,7 @@ export class CityView {
       g.add(base, obelisk, cap, label);
       g.position.set(m.x, m.y, m.z);
       this.scene.add(g);
+      this.addCircleCollider(m.x, m.z, 2.05);
     }
 
     const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5c422c, flatShading: true });
@@ -459,6 +642,7 @@ export class CityView {
       g.add(trunk, crown);
       g.position.set(x, y, z);
       this.scene.add(g);
+      this.addCircleCollider(x, z, 0.35 * s);
     }
   }
 
@@ -647,7 +831,8 @@ export class CityView {
   }
 
   teleportTo(x, z) {
-    this.playerPos.set(x, this.terrainHeight(x, z), z);
+    const res = this.resolveCollisions(x, z, 0.42);
+    this.playerPos.set(res.x, this.walkableHeight(res.x, res.z), res.z);
     this.playerMesh.position.copy(this.playerPos);
     if (this.hooks.onPlayerMove) {
       this.hooks.onPlayerMove(this.playerPos.x, this.playerPos.y, this.playerPos.z, this.playerYaw);
@@ -679,10 +864,11 @@ export class CityView {
       const cos = Math.cos(this.playerYaw);
       const dx = (sin * nf + cos * ns) * speed * dt;
       const dz = (cos * nf - sin * ns) * speed * dt;
-      this.playerPos.x = Math.max(-210, Math.min(210, this.playerPos.x + dx));
-      this.playerPos.z = Math.max(-210, Math.min(210, this.playerPos.z + dz));
-      this.playerPos.y = this.terrainHeight(this.playerPos.x, this.playerPos.z);
+      const res = this.resolveCollisions(this.playerPos.x + dx, this.playerPos.z + dz, 0.42);
+      this.playerPos.x = res.x;
+      this.playerPos.z = res.z;
     }
+    this.playerPos.y = this.walkableHeight(this.playerPos.x, this.playerPos.z);
 
     this.playerMesh.position.copy(this.playerPos);
     this.playerMesh.rotation.y = this.playerYaw;
@@ -732,13 +918,20 @@ export class CityView {
         this.playerPos.z + cos * 8
       );
     } else {
-      const camDist = 7.4;
-      const camH = 2.4 + Math.sin(this.camPitch) * 4.5;
+      const camDist = this.currentBuilding ? 3.1 : 7.4;
+      const camH = this.currentBuilding ? 2.1 : (2.4 + Math.sin(this.camPitch) * 4.5);
       const horiz = Math.cos(this.camPitch) * camDist;
+      let cx = this.playerPos.x - sin * horiz;
+      let cz = this.playerPos.z - cos * horiz;
+      // Pull third-person camera clear of walls if needed
+      const camRes = this.resolveCollisions(cx, cz, 0.35);
+      cx = camRes.x;
+      cz = camRes.z;
+      const groundAtCam = this.terrainHeight(cx, cz);
       this.camera.position.set(
-        this.playerPos.x - sin * horiz,
-        this.playerPos.y + Math.max(1.2, camH),
-        this.playerPos.z - cos * horiz
+        cx,
+        Math.max(groundAtCam + 0.6, this.playerPos.y + Math.max(1.2, camH)),
+        cz
       );
       this.camera.lookAt(this.playerPos.x, this.playerPos.y + 1.45, this.playerPos.z);
     }
