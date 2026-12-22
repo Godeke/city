@@ -1,0 +1,5 @@
+/target/
+/worlds/
+*.log
+.DS_Store
+Thumbs.db

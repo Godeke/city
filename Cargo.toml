@@ -1,0 +1,12 @@
+[package]
+name = "city"
+version = "0.1.0"
+edition = "2024"
+description = "Shared multi-scale historical 3D world server and client"
+
+# Zero third-party dependencies by design (pure Rust std)
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"

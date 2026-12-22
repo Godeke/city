@@ -1,0 +1,143 @@
+# City — Shared Multi-Scale Historical 3D World
+
+## 1. Vision & Core Pillars
+**City** is a multiplayer client–server 3D sandbox inspired by the deep historical characterization of *Dwarf Fortress*, experienced from ground level as an embodied agent inside a living, procedurally evolved city.
+
+- **Setting**: Low-fantasy, pre-industrial / historical fantasy (antiquity progressing into late medieval / Renaissance). Distinct cultures, naming roots, guilds, and subtle mythic remnants rooted in deep history rather than everyday flashy magic.
+- **Core Gameplay Pillars**:
+  1. **Social & Investigative Sandbox (Primary)**: Explore the city, converse with citizens, trace multi-generational family trees, read civic archives/chronicles, chase rumors, and uncover historical mysteries — including the stories of distant regions that cannot be visited directly.
+  2. **Economic & Civic Participation (Architected)**: Jobs, workshops, trading, guilds, property, and civic influence built cleanly atop the live economic simulation.
+  3. **Adventure & Survival (Supporting)**: Grounded agent needs (hunger/rest), guards/laws, conflict hooks, and explorable historic ruins in the city outskirts.
+- **Multiplayer & Player Entry**:
+  - 2–16 player persistent co-op shard (self-hosted or dedicated server).
+  - Every player joins as an **outsider / traveler** arriving via regional caravan or harbor with a clean slate, naturally motivating exploration, reputation-building, and historical discovery.
+
+---
+
+## 2. Architecture & Supply-Chain Policy
+
+### Ultra-Lean Dependency Philosophy
+To eliminate package-ecosystem supply-chain risk and guarantee long-term maintainability:
+- **Server (`server/`)**: Pure Rust (`std`-only, **zero third-party crates**). Deterministic PRNG, 3D noise, HTTP/1.1 static + API server, RFC 6455 WebSocket server, binary snapshot persistence, and append-only chronicle logs are implemented directly in audited in-repo modules.
+- **Client (`client/`)**: Pure Vanilla JS ES modules served directly by the Rust server — **zero `npm`, zero bundler, zero runtime CDN calls**.
+- **3D Engine (`client/vendor/`)**: A single pinned, locally vendored/forkable `three.module.min.js` checked into the repo with its version, provenance, and SHA-256 checksum recorded in `client/vendor/VENDOR.md`.
+
+### Server–Client Architecture
+- **Authoritative Simulation Server**: Runs world genesis (Stages 1–4) and the live city simulation (Stage 5) entirely in RAM for speed.
+- **Observable Genesis Protocol**: World generation streams stage snapshots and progress over HTTP/WebSocket so connected clients can watch the planet form, inspect climate/habitability, optionally select a candidate region, watch centuries of regional history unfold, and witness city eras materialize before stepping onto the streets.
+- **Persistence**: Self-contained world directories (`worlds/<seed>/`) containing:
+  - `snapshot.bin`: Versioned binary snapshot of the entire deterministic world + live simulation state.
+  - `chronicle.jsonl`: Append-only human-inspectable event log of regional history, genealogies, and live events.
+- **3D Client Visuals & Controls**:
+  - Stylized low-poly / procedural 3D meshes assembled from era-aware building grammars.
+  - Every building has a deterministically generated, enterable interior streamed by proximity.
+  - Toggleable **Third-Person (default)** / **First-Person** camera (`V` to toggle), WASD movement, mouse-look, interact (`E`), dialogue/chronicle/family-tree/world-atlas overlays.
+
+---
+
+## 3. Five-Stage Multi-Scale Simulation Pipeline
+
+All stages are strictly deterministic from a 64-bit world seed (`SplitMix64` / `Xoshiro256++`).
+
+### Stage 1 — Planetary Genesis (Geodesic 3D Globe)
+- **Topology**: Subdivided icosphere dual / geodesic mesh (~2,562 cells at subdivision 4, configurable up to ~10,242 cells) — zero polar distortion and uniform 5–6 neighbor adjacency.
+- **Tectonics**: 12–18 lithospheric plates (continental & oceanic) with drift velocity vectors. Convergent boundaries uplift mountain ranges and volcanic arcs; divergent boundaries create rifts and mid-ocean ridges; transform faults fracture coastlines.
+- **Atmosphere & Ocean Currents**: Latitude-driven Hadley/Ferrel/Polar wind belts deflected by Coriolis force; gyre ocean currents carrying warm equatorial or cold polar thermal anomalies along coastlines.
+- **Hydrology, Climate & Habitability**: Elevation lapse rate, ocean thermal modulation, prevailing moisture transport with orographic rain shadows, biome classification, and a composite **Habitability Score** (temperature comfort, freshwater/rainfall, soil/slope, coastal/river access, mineral diversity) to rank candidate cradles of civilization.
+
+### Stage 2 — Global Context & Regional History (~500–1,000 Years)
+- **Coarse Global Polities**: Places lightweight distant civilizations across other habitable regions of the globe, generating distant names, cultural traits, exotic goods, mythic legends, and occasional travelers/news that inform the local world.
+- **Regional Zoom**: Projects the selected candidate region (plus surrounding drainage basin) onto a higher-resolution regional grid (`96×96` cells) with downscaled terrain, river networks (flow accumulation), fertile floodplains, timber, stone, clay, iron, salt, and copper deposits.
+- **Civilization Simulation**: Simulates 600–900 years in annual/decadal ticks:
+  - Founding tribes/cultures around high-resource river/coastal sites.
+  - Settlement growth, trade routes, cultural divergence (naming syllables, architectural motifs, deities/myths, civic values).
+  - Alliances, border wars, schisms, famines/plagues, conquests, golden ages, and collapses that leave historic ruins and artifacts on the map.
+  - Selects (or lets the host select) the longest-lived, historically rich city as the **Flagship City**.
+
+### Stage 3 — City Era Materialization (Playable 3D City)
+- **Playable Footprint**: ~1–2 km² walkable area (~640m × 640m core + outskirts/docks/farms/nearby ruins) built from the flagship city's regional terrain, river/coast, and resource profile.
+- **Era-Layered Urban Growth**:
+  1. *Founding Era (Antiquity)*: Defensive core/citadel/shrine, river ford/dock, organic footpaths, stone foundations.
+  2. *Expansion Era (Early Medieval)*: Market square, inner stone wall, guild quarters (smiths, bakers, weavers, masons), timber-framed houses.
+  3. *Upheaval & Rebuilding*: Historical fires, sieges, or regime changes from Stage 2 leave scarred districts, repurposed ruins, monuments, and older stone basements under newer structures.
+  4. *Modern Era (Late Medieval / Renaissance)*: Outer suburbs, civic archive/library, taverns, stone plazas, harbor warehouses, paved boulevards, and surrounding farms.
+- **Deterministic Enterable Interiors**: Every building generates interior floor plans (ground floor shop/hall/kitchen, upper living rooms, stairs, doors, workstations, beds, hearths, bookshelves) deterministically from its lot geometry, historical era, and current occupation, streamed by proximity to clients.
+- **Regional Links**: Neighboring cities from Stage 2 remain active off-map as origins for caravans, ships, migrants, trade goods, and news.
+
+### Stage 4 — Generational Society & DF-Style Characterization
+- **Scale**: 300–600 living citizens + ~1,000–2,000 recorded ancestors simulated across 4–5 generations (~120–150 years leading up to the present day). Zero fake filler crowds — every citizen in the city is a complete individual.
+- **Life Simulation**: Birth, parentage, childhood/apprenticeship or formal education (or none), personality facets (curiosity, honesty, ambition, empathy, courage, patience, superstition, greed), skills, career/guild assignment, courtship/marriage (or staying unmarried), children, inheritance of homes/heirlooms, scandals, friendships, rivalries, illnesses, and deaths.
+- **Social Memory & Archives**: Significant regional and family events are recorded in:
+  - **Civic Archive / Library books** (chronicles of wars, eras, distant polities, genealogies).
+  - **Personal Memories** held by citizens (biased by personality, lineage, and hearsay).
+  - **Physical Monuments & Heirlooms** linked to historical figures.
+
+### Stage 5 — Live Society, Economy & Knowledge-Graph Dialogue
+- **Living Calendar**: Default ~1 in-game day = 36 real minutes (configurable; auto-pauses when 0 players are online by default, optional 24/7 mode). Full daily cycle, weekly market days, seasonal weather, arriving regional caravans, and ongoing life events (marriages, births, aging).
+- **Autonomous NPC Routines**: Every living citizen follows utility-driven daily schedules using A*/waypoint street & interior navigation: sleeping at home, eating meals, walking to workshops/stalls/fields/archives, producing & trading goods in a closed-loop economy (coin, wages, food, crafts), socializing in taverns/plazas, and exchanging rumors.
+- **Knowledge-Graph Dialogue & Rumor Spread**:
+  - NPCs hold a personal set of **Known Facts** (direct memories, family stories, rumors heard from neighbors, books read) tagged with confidence/source/bias.
+  - Players converse via structured topic queries (*Self & Family*, *Work & Guild*, *Local Rumors*, *City History*, *Distant Lands*, *Ask about Person/Place/Event*).
+  - 100% deterministic and offline out of the box, with a clean pluggable **Dialogue Phrasing Hook** (`DialoguePhraser` trait) so an optional local/API LLM can later phrase replies strictly grounded in the server's fact payload.
+- **Player Agency Foundations**:
+  - Multiplayer presence (live avatars, chat, shared world state).
+  - Investigative journal (collected facts, discovered family links, map pins, archive excerpts).
+  - Foundational economic/civic & survival hooks: player coin purse, inventory, buying food/goods from merchants, hunger/stamina/rest, reputation per citizen & faction, and guards responding to disturbances.
+
+---
+
+## 4. Repository Layout
+
+```text
+city/
+├── DESIGN.md
+├── Cargo.toml                  # Rust workspace / binary crate (zero third-party deps)
+├── src/
+│   ├── main.rs                 # CLI entry, world load/create, server startup
+│   ├── util/
+│   │   ├── mod.rs
+│   │   ├── rng.rs              # Deterministic SplitMix64 / Xoshiro256++
+│   │   ├── noise.rs            # 3D simplex / value fBm noise
+│   │   ├── json.rs             # Minimal audited JSON encoder & parser
+│   │   └── binary.rs           # Versioned binary snapshot reader/writer
+│   ├── net/
+│   │   ├── mod.rs
+│   │   ├── http.rs             # Static file serving + JSON REST API
+│   │   ├── ws.rs               # Pure-std RFC 6455 WebSocket + SHA-1/Base64
+│   │   └── protocol.rs         # Client/Server message schemas
+│   ├── sim/
+│   │   ├── mod.rs              # Top-level World orchestrator & persistence
+│   │   ├── stage1_planet.rs    # Geodesic icosphere, tectonics, currents, climate
+│   │   ├── stage2_region.rs    # Global polities + regional hydrology & 800yr history
+│   │   ├── stage3_city.rs      # Era-layered 3D city, road graph, lots, interiors
+│   │   ├── stage4_society.rs   # 4-5 generations, genealogy, traits, archives
+│   │   └── stage5_live.rs      # Live clock, NPC schedules, economy, rumors, dialogue
+│   └── world_state.rs          # Thread-safe shared state, players, journal, actions
+└── client/
+    ├── index.html
+    ├── styles.css
+    ├── vendor/
+    │   ├── VENDOR.md           # Provenance & SHA-256 for vendored Three.js
+    │   └── three.module.min.js # Single pinned/forkable Three.js ES module
+    └── js/
+        ├── main.js             # App controller, WebSocket client, mode router
+        ├── views/
+        │   ├── planet_view.js  # Stage 1 interactive 3D geodesic globe & overlays
+        │   ├── region_view.js  # Stage 2 regional 3D relief map & history timeline
+        │   └── city_view.js    # Stage 3–5 walkable 3D city, interiors, FP/TP cam
+        └── ui/
+            ├── genesis_hud.js  # Seed entry, stage progress, candidate picker
+            ├── dialogue_ui.js  # Knowledge-graph conversation & rumor panel
+            ├── archive_ui.js   # Family tree explorer, chronicles, world atlas
+            └── player_hud.js   # Needs, coin, inventory, journal, multiplayer chat
+```
+
+---
+
+## 5. Development Milestones
+
+1. **Milestone 1 — Core Shell & Stage 1 Planetary Genesis**: Pure-Rust HTTP+WebSocket server, deterministic RNG/noise/JSON/binary utilities, vendored Three.js client, interactive 3D geodesic planet with tectonic plates, elevation, ocean currents, wind/precipitation, temperature, biomes, habitability heatmap, and candidate region selection.
+2. **Milestone 2 — Stage 2 Regional History & Global Context**: Coarse global polities across habitable zones + high-res regional zoom (`96×96`), rivers, mineral/fertile resources, 800-year civilization simulation (rise, trade, wars, collapse, ruins, myths), interactive 3D regional relief & history timeline viewer.
+3. **Milestone 3 — Stage 3 Procedural 3D City, Interiors & Multiplayer**: Multi-era city growth simulator, organic street network, era-styled buildings with deterministically generated enterable interiors, toggleable third-person/first-person controls, collision/navigation, and real-time multiplayer avatars & chat.
+4. **Milestone 4 — Stage 4 Generational Society & Archives**: 4–5 generation life simulation (300–600 living + 1,000+ ancestors), DF-style traits, careers, marriages, inheritance, family tree browser, civic archives/books, and historical monuments linking city landmarks to regional history.
+5. **Milestone 5 — Stage 5 Live Society, Economy & Knowledge-Graph Dialogue**: Living calendar, utility-AI daily routines for every citizen, closed-loop goods/coin/food economy, rumor spread, structured topic dialogue with pluggable LLM phraser trait, investigative journal, player trading/needs/reputation, and full binary snapshot persistence.

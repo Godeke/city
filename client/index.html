@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CITY — Multi-Scale Historical 3D World</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="viewport"></div>
+
+  <header id="topbar">
+    <div class="brand">
+      <span class="brand-sigil">◈</span>
+      <div>
+        <div class="brand-title">CITY</div>
+        <div class="brand-sub" id="world-subtitle">Genesis Atlas</div>
+      </div>
+    </div>
+
+    <nav id="stage-stepper">
+      <button class="stage-btn active" data-stage="1">1. Planet</button>
+      <button class="stage-btn" data-stage="2" disabled>2. Region</button>
+      <button class="stage-btn" data-stage="5" disabled>3–5. Live 3D City</button>
+    </nav>
+
+    <div class="seed-bar">
+      <input id="player-name" type="text" value="Wayfarer" placeholder="Traveler name" title="Your Traveler Name" style="width:105px;" />
+      <input id="seed-input" type="text" value="aldoria-42" placeholder="World seed..." />
+      <button id="btn-generate" class="btn-primary">Forge Planet</button>
+      <button id="btn-save" class="btn-secondary" title="Save binary snapshot & chronicles">Save</button>
+      <span id="conn-dot" class="conn-dot" title="Server WebSocket"></span>
+    </div>
+  </header>
+
+  <aside id="left-panel" class="panel"></aside>
+  <aside id="right-panel" class="panel"></aside>
+  <div id="interact-prompt" class="interact-prompt"></div>
+  <div id="bottom-bar" class="bottom-bar"></div>
+  <div id="dialogue-modal" class="dialogue-drawer"></div>
+  <div id="archive-modal" class="archive-backdrop"></div>
+  <div id="toast-container"></div>
+
+  <script type="module" src="/js/main.js"></script>
+</body>
+</html>

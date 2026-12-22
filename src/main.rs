@@ -1,0 +1,542 @@
+mod net;
+mod sim;
+mod util;
+
+use std::io::Write;
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use net::http::{HttpRequest, read_http_request, serve_static_file, write_json, write_response};
+use net::ws::{WsMessage, WsSender, compute_accept_key, read_ws_message};
+use sim::World;
+use util::json::Json;
+use util::rng::Rng;
+
+struct AppState {
+    world: RwLock<World>,
+    clients: Mutex<Vec<(u64, WsSender)>>,
+    next_client_id: Mutex<u64>,
+    client_dir: PathBuf,
+}
+
+impl AppState {
+    fn broadcast(&self, msg: &str) {
+        let mut clients = self.clients.lock().unwrap();
+        clients.retain(|(_, sender)| sender.send_text(msg).is_ok());
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut port: u16 = 8080;
+    let mut seed_str = String::from("aldoria-42");
+    let mut auto_full = false;
+    let mut load_path: Option<PathBuf> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" if i + 1 < args.len() => {
+                port = args[i + 1].parse().unwrap_or(8080);
+                i += 2;
+            }
+            "--seed" if i + 1 < args.len() => {
+                seed_str = args[i + 1].clone();
+                i += 2;
+            }
+            "--full" => {
+                auto_full = true;
+                i += 1;
+            }
+            "--load" if i + 1 < args.len() => {
+                load_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let world = if let Some(ref lp) = load_path {
+        println!("[city] Loading snapshot from {}...", lp.display());
+        World::load_from_snapshot(lp).expect("failed to load snapshot")
+    } else {
+        let seed = Rng::from_seed_str(&seed_str);
+        println!("[city] Generating Stage 1 planet for seed '{seed_str}' ({seed})...");
+        let mut w = World::new_planet(seed, seed_str);
+        println!(
+            "[city] Planet '{}' ready ({} geodesic cells, {} candidate cradles).",
+            w.planet.name,
+            w.planet.cells.len(),
+            w.planet.candidates.len()
+        );
+        if auto_full {
+            println!("[city] Auto-advancing through Stages 2 -> 5...");
+            w.advance_to_region(0);
+            w.advance_to_city_and_live(None);
+            let city = w.city.as_ref().unwrap();
+            let soc = w.society.as_ref().unwrap();
+            println!(
+                "[city] Flagship city '{}' ready ({} buildings, {} living citizens across {} generations).",
+                city.name,
+                city.buildings.len(),
+                soc.living_ids.len(),
+                soc.generations_simulated
+            );
+        }
+        w
+    };
+
+    let client_dir = PathBuf::from("client");
+    let state = Arc::new(AppState {
+        world: RwLock::new(world),
+        clients: Mutex::new(Vec::new()),
+        next_client_id: Mutex::new(1),
+        client_dir,
+    });
+
+    // Background live simulation tick loop (10 Hz sim, 5 Hz broadcast)
+    {
+        let st = Arc::clone(&state);
+        thread::spawn(move || {
+            let mut last = Instant::now();
+            let mut tick_count: u64 = 0;
+            loop {
+                thread::sleep(Duration::from_millis(100));
+                let now = Instant::now();
+                let dt = now.duration_since(last).as_secs_f32().min(0.25);
+                last = now;
+                tick_count += 1;
+
+                let payload = {
+                    let mut w = st.world.write().unwrap();
+                    let World {
+                        region,
+                        city,
+                        society,
+                        live,
+                        ..
+                    } = &mut *w;
+                    if let (Some(reg), Some(cty), Some(soc), Some(lv)) = (
+                        region.as_ref(),
+                        city.as_ref(),
+                        society.as_mut(),
+                        live.as_mut(),
+                    ) {
+                        lv.tick(dt, cty, reg, soc);
+                        if tick_count % 2 == 0 && !lv.players.is_empty() {
+                            Some(lv.snapshot_json(soc).encode())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(msg) = payload {
+                    st.broadcast(&msg);
+                }
+            }
+        });
+    }
+
+    let addr = format!("127.0.0.1:{port}");
+    let listener = TcpListener::bind(&addr).expect("failed to bind TCP listener");
+    println!("[city] Server listening at http://{addr}");
+
+    for incoming in listener.incoming() {
+        match incoming {
+            Ok(stream) => {
+                let st = Arc::clone(&state);
+                thread::spawn(move || {
+                    let _ = handle_connection(stream, st);
+                });
+            }
+            Err(e) => eprintln!("[city] accept error: {e}"),
+        }
+    }
+}
+
+fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Result<()> {
+    let _ = stream.set_nodelay(true);
+    let Some(req) = read_http_request(&mut stream)? else {
+        return Ok(());
+    };
+
+    if req.path == "/ws"
+        && req
+            .headers
+            .get("upgrade")
+            .map(|v| v.eq_ignore_ascii_case("websocket"))
+            .unwrap_or(false)
+    {
+        if let Some(key) = req.headers.get("sec-websocket-key") {
+            let accept = compute_accept_key(key);
+            let handshake = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            stream.write_all(handshake.as_bytes())?;
+            stream.flush()?;
+            return handle_ws(stream, state);
+        }
+    }
+
+    if req.path.starts_with("/api/") {
+        return handle_api(&mut stream, &req, &state);
+    }
+
+    serve_static_file(&mut stream, &state.client_dir, &req.path)
+}
+
+fn handle_api(stream: &mut TcpStream, req: &HttpRequest, state: &AppState) -> std::io::Result<()> {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/status") => {
+            let w = state.world.read().unwrap();
+            write_json(stream, "200 OK", &w.summary_json().encode())
+        }
+        ("GET", "/api/planet") => {
+            let w = state.world.read().unwrap();
+            write_json(stream, "200 OK", &w.planet.to_json().encode())
+        }
+        ("GET", "/api/region") => {
+            let w = state.world.read().unwrap();
+            if let Some(ref reg) = w.region {
+                write_json(stream, "200 OK", &reg.to_json().encode())
+            } else {
+                write_json(stream, "404 Not Found", "{\"error\":\"Stage 2 not generated yet\"}")
+            }
+        }
+        ("GET", "/api/city") => {
+            let w = state.world.read().unwrap();
+            if let Some(ref city) = w.city {
+                write_json(stream, "200 OK", &city.to_json().encode())
+            } else {
+                write_json(stream, "404 Not Found", "{\"error\":\"Stage 3 not generated yet\"}")
+            }
+        }
+        ("GET", "/api/society") => {
+            let w = state.world.read().unwrap();
+            if let Some(ref soc) = w.society {
+                write_json(stream, "200 OK", &soc.summary_json().encode())
+            } else {
+                write_json(stream, "404 Not Found", "{\"error\":\"Stage 4 not generated yet\"}")
+            }
+        }
+        ("GET", "/api/books") => {
+            let w = state.world.read().unwrap();
+            if let Some(ref soc) = w.society {
+                write_json(stream, "200 OK", &soc.books_json().encode())
+            } else {
+                write_json(stream, "404 Not Found", "[]")
+            }
+        }
+        ("GET", "/api/citizen") => {
+            let cid = req
+                .query
+                .get("id")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            let w = state.world.read().unwrap();
+            if let (Some(soc), Some(city)) = (w.society.as_ref(), w.city.as_ref()) {
+                if let Some(detail) = soc.citizen_detail_json(cid, city) {
+                    return write_json(stream, "200 OK", &detail.encode());
+                }
+            }
+            write_json(stream, "404 Not Found", "{\"error\":\"Citizen not found\"}")
+        }
+        ("POST", "/api/genesis/planet") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let parsed = Json::parse(&body_str).unwrap_or_else(|_| Json::obj());
+            let seed_label = parsed
+                .get("seed")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "aldoria-42".to_string());
+            let seed = Rng::from_seed_str(&seed_label);
+            let new_world = World::new_planet(seed, seed_label);
+            let planet_json = new_world.planet.to_json().encode();
+            let summary = new_world.summary_json();
+            {
+                let mut w = state.world.write().unwrap();
+                *w = new_world;
+            }
+            broadcast_world_updated(state, summary);
+            write_json(stream, "200 OK", &planet_json)
+        }
+        ("POST", "/api/genesis/region") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let parsed = Json::parse(&body_str).unwrap_or_else(|_| Json::obj());
+            let cand_idx = parsed
+                .get("candidate_index")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let (region_json, summary) = {
+                let mut w = state.world.write().unwrap();
+                w.advance_to_region(cand_idx);
+                (
+                    w.region.as_ref().unwrap().to_json().encode(),
+                    w.summary_json(),
+                )
+            };
+            broadcast_world_updated(state, summary);
+            write_json(stream, "200 OK", &region_json)
+        }
+        ("POST", "/api/genesis/city") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let parsed = Json::parse(&body_str).unwrap_or_else(|_| Json::obj());
+            let sid = parsed
+                .get("settlement_id")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
+            let (resp_json, summary) = {
+                let mut w = state.world.write().unwrap();
+                w.advance_to_city_and_live(sid);
+                let _ = w.save_to_disk();
+                let mut out = Json::obj();
+                out.push_kv("summary", w.summary_json());
+                out.push_kv("city", w.city.as_ref().unwrap().to_json());
+                out.push_kv("society", w.society.as_ref().unwrap().summary_json());
+                (out.encode(), w.summary_json())
+            };
+            broadcast_world_updated(state, summary);
+            write_json(stream, "200 OK", &resp_json)
+        }
+        ("POST", "/api/save") => {
+            let res = {
+                let w = state.world.read().unwrap();
+                w.save_to_disk()
+            };
+            match res {
+                Ok(p) => {
+                    let mut o = Json::obj();
+                    o.push_kv("ok", Json::Bool(true));
+                    o.push_kv("path", Json::str(p.display().to_string()));
+                    write_json(stream, "200 OK", &o.encode())
+                }
+                Err(e) => {
+                    let mut o = Json::obj();
+                    o.push_kv("ok", Json::Bool(false));
+                    o.push_kv("error", Json::str(e));
+                    write_json(stream, "500 Internal Server Error", &o.encode())
+                }
+            }
+        }
+        ("POST", "/api/timescale") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let parsed = Json::parse(&body_str).unwrap_or_else(|_| Json::obj());
+            let scale = parsed
+                .get("scale")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0)
+                .clamp(0.0, 40.0) as f32;
+            let mut w = state.world.write().unwrap();
+            if let Some(ref mut lv) = w.live {
+                lv.time_scale = scale;
+            }
+            write_json(stream, "200 OK", "{\"ok\":true}")
+        }
+        _ => write_response(stream, "404 Not Found", "text/plain", b"Unknown API endpoint"),
+    }
+}
+
+fn broadcast_world_updated(state: &AppState, summary: Json) {
+    let mut ev = Json::obj();
+    ev.push_kv("type", Json::str("world_updated"));
+    ev.push_kv("summary", summary);
+    state.broadcast(&ev.encode());
+}
+
+fn handle_ws(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Result<()> {
+    let client_id = {
+        let mut id = state.next_client_id.lock().unwrap();
+        let cur = *id;
+        *id += 1;
+        cur
+    };
+    let sender = WsSender::new(stream.try_clone()?);
+    {
+        let mut clients = state.clients.lock().unwrap();
+        clients.push((client_id, sender.clone()));
+    }
+
+    // Send hello with current world summary
+    {
+        let w = state.world.read().unwrap();
+        let mut hello = Json::obj();
+        hello.push_kv("type", Json::str("hello"));
+        hello.push_kv("client_id", Json::Int(client_id as i64));
+        hello.push_kv("summary", w.summary_json());
+        let _ = sender.send_text(&hello.encode());
+    }
+
+    while let Ok(Some(msg)) = read_ws_message(&mut stream) {
+        match msg {
+            WsMessage::Ping(p) => {
+                let _ = sender.send_pong(&p);
+            }
+            WsMessage::Close => {
+                let _ = sender.send_close();
+                break;
+            }
+            WsMessage::Text(txt) => {
+                if let Ok(json) = Json::parse(&txt) {
+                    handle_ws_command(client_id, &json, &sender, &state);
+                }
+            }
+        }
+    }
+
+    // Clean up player from live world on disconnect
+    {
+        let mut w = state.world.write().unwrap();
+        if let Some(ref mut lv) = w.live {
+            lv.remove_player(client_id);
+        }
+    }
+    let mut clients = state.clients.lock().unwrap();
+    clients.retain(|(id, _)| *id != client_id);
+    Ok(())
+}
+
+fn handle_ws_command(client_id: u64, json: &Json, sender: &WsSender, state: &AppState) {
+    let Some(cmd) = json.get("type").and_then(|v| v.as_str()) else {
+        return;
+    };
+    match cmd {
+        "ping" => {
+            let _ = sender.send_text("{\"type\":\"pong\"}");
+        }
+        "join_city" => {
+            let name = json
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let snap_opt = {
+                let mut w = state.world.write().unwrap();
+                let World { city, society, live, .. } = &mut *w;
+                if let (Some(c), Some(s), Some(l)) = (city.as_ref(), society.as_ref(), live.as_mut()) {
+                    if !l.players.contains_key(&client_id) {
+                        l.add_player(client_id, name, c);
+                    }
+                    Some(l.snapshot_json(s).encode())
+                } else {
+                    None
+                }
+            };
+            if let Some(snap) = snap_opt {
+                let _ = sender.send_text(&snap);
+            }
+        }
+        "move" => {
+            let x = json.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let z = json.get("z").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let yaw = json.get("yaw").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let mut w = state.world.write().unwrap();
+            let World { city, live, .. } = &mut *w;
+            if let (Some(c), Some(l)) = (city.as_ref(), live.as_mut()) {
+                if let Some(p) = l.players.get_mut(&client_id) {
+                    p.x = x.clamp(-215.0, 215.0);
+                    p.z = z.clamp(-215.0, 215.0);
+                    p.y = c.terrain_height(p.x, p.z);
+                    p.yaw = yaw;
+                }
+            }
+        }
+        "chat" => {
+            let text = json.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if text.is_empty() {
+                return;
+            }
+            let sender_name = {
+                let mut w = state.world.write().unwrap();
+                if let Some(ref mut lv) = w.live {
+                    let n = lv
+                        .players
+                        .get(&client_id)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| format!("Traveler-{client_id}"));
+                    lv.push_feed(format!("[Chat] {n}: {text}"));
+                    n
+                } else {
+                    format!("Traveler-{client_id}")
+                }
+            };
+            let mut msg = Json::obj();
+            msg.push_kv("type", Json::str("chat"));
+            msg.push_kv("from", Json::str(sender_name));
+            msg.push_kv("text", Json::str(text));
+            state.broadcast(&msg.encode());
+        }
+        "talk" => {
+            let cid = json.get("citizen_id").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let topic = json.get("topic").and_then(|v| v.as_str()).unwrap_or("greeting");
+            let reply = {
+                let mut w = state.world.write().unwrap();
+                let World { city, society, live, .. } = &mut *w;
+                if let (Some(c), Some(s), Some(l)) = (city.as_ref(), society.as_ref(), live.as_mut()) {
+                    l.talk_to_npc(client_id, cid, topic, c, s)
+                } else {
+                    None
+                }
+            };
+            if let Some(dlg) = reply {
+                let mut o = Json::obj();
+                o.push_kv("type", Json::str("dialogue"));
+                o.push_kv("payload", dlg.to_json());
+                let _ = sender.send_text(&o.encode());
+            }
+        }
+        "buy" => {
+            let good_id = json.get("good_id").and_then(|v| v.as_str()).unwrap_or("");
+            let res = {
+                let mut w = state.world.write().unwrap();
+                if let Some(ref mut lv) = w.live {
+                    lv.buy_good(client_id, good_id)
+                } else {
+                    Err("City not live".into())
+                }
+            };
+            send_action_result(sender, res);
+        }
+        "eat" => {
+            let good_id = json.get("good_id").and_then(|v| v.as_str()).unwrap_or("");
+            let res = {
+                let mut w = state.world.write().unwrap();
+                if let Some(ref mut lv) = w.live {
+                    lv.eat_good(client_id, good_id)
+                } else {
+                    Err("City not live".into())
+                }
+            };
+            send_action_result(sender, res);
+        }
+        "set_timescale" => {
+            let scale = json.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0).clamp(0.0, 40.0) as f32;
+            let mut w = state.world.write().unwrap();
+            if let Some(ref mut lv) = w.live {
+                lv.time_scale = scale;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn send_action_result(sender: &WsSender, res: Result<String, String>) {
+    let mut o = Json::obj();
+    o.push_kv("type", Json::str("action_result"));
+    match res {
+        Ok(msg) => {
+            o.push_kv("ok", Json::Bool(true));
+            o.push_kv("message", Json::str(msg));
+        }
+        Err(err) => {
+            o.push_kv("ok", Json::Bool(false));
+            o.push_kv("message", Json::str(err));
+        }
+    }
+    let _ = sender.send_text(&o.encode());
+}
