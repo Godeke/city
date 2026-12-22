@@ -1,15 +1,23 @@
 export class ArchiveUI {
   constructor(container, hooks) {
     this.el = container;
-    this.hooks = hooks;
+    this.hooks = hooks || {};
     this.isOpen = false;
-    this.tab = 'journal'; // 'journal' | 'books' | 'genealogy' | 'census'
+    this.tab = 'notebook'; // 'notebook' | 'journal' | 'books' | 'genealogy' | 'census' | 'economy'
+    this.notebookSub = 'web'; // 'web' | 'civic' | 'favors'
     this.books = [];
     this.society = null;
     this.journalFacts = [];
     this.selectedCitizen = null;
     this.selectedBookIdx = 0;
     this.economy = null;
+    this.notebook = null;
+    this.selectedWebNodeId = null;
+    this._nodePositions = [];
+  }
+
+  getPlayerName() {
+    return this.hooks.getPlayerName ? this.hooks.getPlayerName() : 'Wayfarer';
   }
 
   async refreshEconomy() {
@@ -17,6 +25,22 @@ export class ArchiveUI {
     if (r.ok) {
       this.economy = await r.json();
       if (this.isOpen && this.tab === 'economy') this.render();
+    }
+  }
+
+  async refreshNotebook() {
+    const pname = encodeURIComponent(this.getPlayerName());
+    const r = await fetch(`/api/notebook?player=${pname}`);
+    if (r.ok) {
+      this.notebook = await r.json();
+      if (
+        this.selectedWebNodeId === null &&
+        this.notebook.known_citizens &&
+        this.notebook.known_citizens.length > 0
+      ) {
+        this.selectedWebNodeId = this.notebook.known_citizens[0].id;
+      }
+      if (this.isOpen && this.tab === 'notebook') this.render();
     }
   }
 
@@ -55,6 +79,7 @@ export class ArchiveUI {
     this.el.classList.toggle('open', this.isOpen);
     if (this.isOpen) {
       if (this.tab === 'economy') this.refreshEconomy();
+      if (this.tab === 'notebook') this.refreshNotebook();
       this.render();
     }
   }
@@ -66,19 +91,21 @@ export class ArchiveUI {
 
   render() {
     if (!this.isOpen) return;
+    const knownCnt = this.notebook?.known_citizens?.length ?? 0;
     this.el.innerHTML = `
       <div class="archive-window">
         <div class="modal-header">
-          <div class="modal-title">Chronicles, Genealogy & Investigative Journal</div>
+          <div class="modal-title">Wayfarer's Notebook, Civic Charter & Archives</div>
           <button id="arc-close" class="btn-secondary">Close [J]</button>
         </div>
 
         <div class="topic-row" style="margin-bottom:12px;">
+          <button class="btn-secondary ${this.tab === 'notebook' ? 'active' : ''}" data-tab="notebook">Society & Notes (${knownCnt})</button>
           <button class="btn-secondary ${this.tab === 'journal' ? 'active' : ''}" data-tab="journal">Journal (${this.journalFacts.length})</button>
-          <button class="btn-secondary ${this.tab === 'books' ? 'active' : ''}" data-tab="books">Grand Archive Books (${this.books.length})</button>
-          <button class="btn-secondary ${this.tab === 'genealogy' ? 'active' : ''}" data-tab="genealogy">Family Tree & Bio</button>
-          <button class="btn-secondary ${this.tab === 'census' ? 'active' : ''}" data-tab="census">Society Census</button>
-          <button class="btn-secondary ${this.tab === 'economy' ? 'active' : ''}" data-tab="economy">Economy & Supply</button>
+          <button class="btn-secondary ${this.tab === 'books' ? 'active' : ''}" data-tab="books">Grand Archive (${this.books.length})</button>
+          <button class="btn-secondary ${this.tab === 'genealogy' ? 'active' : ''}" data-tab="genealogy">Family Tree</button>
+          <button class="btn-secondary ${this.tab === 'census' ? 'active' : ''}" data-tab="census">Census</button>
+          <button class="btn-secondary ${this.tab === 'economy' ? 'active' : ''}" data-tab="economy">Economy</button>
         </div>
 
         <div class="archive-body" id="arc-body"></div>
@@ -90,12 +117,15 @@ export class ArchiveUI {
       b.addEventListener('click', () => {
         this.tab = b.dataset.tab;
         if (this.tab === 'economy') this.refreshEconomy();
+        if (this.tab === 'notebook') this.refreshNotebook();
         this.render();
       });
     });
 
     const body = this.el.querySelector('#arc-body');
-    if (this.tab === 'journal') {
+    if (this.tab === 'notebook') {
+      this.renderNotebook(body);
+    } else if (this.tab === 'journal') {
       if (this.journalFacts.length === 0) {
         body.innerHTML = `<p class="meta">Your traveler's journal is empty. Walk up to citizens and press <strong>[E]</strong> to learn about family lineages, city eras, rumors, and distant lands.</p>`;
       } else {
@@ -244,5 +274,405 @@ export class ArchiveUI {
         body.querySelector('#econ-refresh').addEventListener('click', () => this.refreshEconomy());
       }
     }
+  }
+
+  renderNotebook(body) {
+    const nb = this.notebook;
+    if (!nb) {
+      body.innerHTML = '<p class="meta">Opening Wayfarer\'s Notebook...</p>';
+      return;
+    }
+
+    const activeFavors = (nb.favors || []).filter((f) => !f.completed).length;
+    const councilDays = nb.days_until_council;
+    const councilTag = councilDays === 0 ? 'TODAY at 10:30!' : `in ${councilDays}d`;
+
+    body.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap;">
+        <div class="topic-row" style="margin:0;">
+          <button class="btn-secondary ${this.notebookSub === 'web' ? 'active' : ''}" data-nbsub="web">Social Web & Notes (${nb.known_citizens.length})</button>
+          <button class="btn-secondary ${this.notebookSub === 'civic' ? 'active' : ''}" data-nbsub="civic">Civic Charter & Council ${nb.civic_charter_unlocked ? '' : '🔒'}</button>
+          <button class="btn-secondary ${this.notebookSub === 'favors' ? 'active' : ''}" data-nbsub="favors">Favors (${activeFavors})</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span class="meta" style="margin:0;">Next Council (${nb.council_hall_name}): <strong>${councilTag}</strong></span>
+          <button id="nb-refresh" class="btn-secondary" style="padding:4px 8px;">Refresh</button>
+        </div>
+      </div>
+      <div id="nb-content" style="height:calc(100% - 42px);"></div>
+    `;
+
+    body.querySelector('#nb-refresh').addEventListener('click', () => this.refreshNotebook());
+    body.querySelectorAll('[data-nbsub]').forEach((b) => {
+      b.addEventListener('click', () => {
+        this.notebookSub = b.dataset.nbsub;
+        this.render();
+      });
+    });
+
+    const content = body.querySelector('#nb-content');
+    if (this.notebookSub === 'web') {
+      this.renderSocialWeb(content, nb);
+    } else if (this.notebookSub === 'civic') {
+      this.renderCivicCharter(content, nb);
+    } else {
+      this.renderFavors(content, nb);
+    }
+  }
+
+  renderSocialWeb(container, nb) {
+    const nodes = nb.known_citizens || [];
+    const edges = nb.known_edges || [];
+
+    if (nodes.length === 0) {
+      container.innerHTML = `
+        <div class="card">
+          <div class="card-title">Your Social Notebook is Blank</div>
+          <p class="meta" style="color:var(--text);line-height:1.5;">
+            As an outsider newly arrived in town, you don't know anyone's alliances, feuds, or ambitions yet.
+            Speak with citizens (<strong>[E]</strong>), ask about their <strong>Ambitions</strong> and <strong>Gossip &amp; Ties</strong>,
+            and your social web will fill in automatically. Entries age into <em>Stale</em> as game weeks pass unless you check back in!
+          </p>
+        </div>
+      `;
+      return;
+    }
+
+    const sel = nodes.find((n) => n.id === this.selectedWebNodeId) || nodes[0];
+    this.selectedWebNodeId = sel.id;
+    const selEdges = edges.filter((e) => e.from === sel.id || e.to === sel.id);
+
+    const freshnessBadge = (item) => {
+      const f = item.freshness || 'fresh';
+      const label = f === 'fresh' ? `Fresh (${item.age_days}d)` : f === 'aging' ? `Aging (${item.age_days}d)` : `Stale (${item.age_days}d — verify!)`;
+      return `<span class="badge ${f}">${label}</span>`;
+    };
+
+    container.innerHTML = `
+      <div class="notebook-grid">
+        <div class="web-canvas-wrap">
+          <canvas id="social-web-canvas" class="web-canvas"></canvas>
+          <div class="web-legend">
+            <span><strong style="color:#f0c975;">●</strong> Kin/Spouse</span>
+            <span><strong style="color:#7ee09a;">●</strong> Friend</span>
+            <span><strong style="color:#f088b8;">●</strong> Suitor</span>
+            <span><strong style="color:#74c7ec;">●</strong> Mentor/Patron</span>
+            <span><strong style="color:#ef767a;">●</strong> Rival</span>
+            <span><em>Dashed/faded = Stale intel</em></span>
+          </div>
+        </div>
+        <div class="dossier-pane">
+          <div class="card ${sel.freshness === 'stale' ? 'stale-card' : ''}">
+            <div class="card-header">
+              <span class="card-title" style="font-size:15px;">${sel.name}</span>
+              ${freshnessBadge(sel)}
+            </div>
+            <div class="meta">
+              ${sel.profession} • ${sel.rank}
+              ${sel.guild ? ` • ${sel.guild}` : ''}
+              ${sel.house ? ` • ${sel.house}` : ''}
+              ${sel.is_councilor ? ' • <span class="badge council">Councilor</span>' : ''}
+            </div>
+            <div class="meta" style="color:var(--text);margin-top:6px;">
+              <strong>Observed Goal:</strong>
+              ${sel.observed_goal
+                ? `${sel.observed_goal} (${sel.observed_goal_progress ?? 0}%)`
+                : '<em>Unknown — ask them about Ambitions</em>'}
+            </div>
+            ${sel.delta_note ? `<div class="delta-banner">Changed since last note: ${sel.delta_note}</div>` : ''}
+          </div>
+
+          <h3>Wayfarer's Personal Notes</h3>
+          <textarea id="nb-note-input" class="note-textarea" placeholder="Jot down suspicions, promises, or plans regarding ${sel.name}...">${(sel.player_note || '').replace(/</g, '&lt;')}</textarea>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:5px;">
+            <button id="nb-save-note" class="btn-primary">Save Note</button>
+            <button id="nb-open-tree" class="btn-secondary">Lineage Bio</button>
+          </div>
+
+          <h3>Observed Ties (${selEdges.length})</h3>
+          ${selEdges.length === 0
+            ? '<div class="meta">No relationships observed yet — ask them about Gossip & Ties.</div>'
+            : selEdges
+                .map(
+                  (e) => `
+                  <div class="card clickable ${e.freshness === 'stale' ? 'stale-card' : ''}" data-pick-node="${e.from === sel.id ? e.to : e.from}">
+                    <div class="card-header">
+                      <span class="card-title" style="font-size:12px;">${e.from_name} → ${e.to_name}</span>
+                      ${freshnessBadge(e)}
+                    </div>
+                    <div class="meta">
+                      <strong>${e.kind}</strong> • Affinity ${e.affinity >= 0 ? '+' : ''}${e.affinity} • Trust ${e.trust} • Respect ${e.respect}
+                      <br/>Source: ${e.source}
+                    </div>
+                    ${e.delta_note ? `<div class="delta-banner">${e.delta_note}</div>` : ''}
+                  </div>
+                `
+                )
+                .join('')}
+
+          <h3>All Noted Citizens (${nodes.length})</h3>
+          <div class="chip-row">
+            ${nodes
+              .map(
+                (n) => `<button class="btn-secondary chip ${n.id === sel.id ? 'active' : ''}" data-pick-node="${n.id}">${n.name}${n.freshness === 'stale' ? ' ⏳' : ''}</button>`
+              )
+              .join('')}
+          </div>
+        </div>
+      </div>
+    `;
+
+    container.querySelectorAll('[data-pick-node]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.selectedWebNodeId = Number(btn.dataset.pickNode);
+        this.render();
+      });
+    });
+
+    container.querySelector('#nb-open-tree').addEventListener('click', () => this.openCitizen(sel.id));
+    container.querySelector('#nb-save-note').addEventListener('click', async () => {
+      const txt = container.querySelector('#nb-note-input').value;
+      if (this.hooks.onSaveNote) {
+        await this.hooks.onSaveNote(sel.id, txt);
+        await this.refreshNotebook();
+      }
+    });
+
+    // Draw interactive Fog-of-War relationship canvas!
+    const canvas = container.querySelector('#social-web-canvas');
+    if (canvas) {
+      this.drawRelationshipCanvas(canvas, nodes, edges, sel.id);
+    }
+  }
+
+  drawRelationshipCanvas(canvas, nodes, edges, selectedId) {
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(320, Math.floor(rect.width || 440));
+    const h = Math.max(300, Math.floor(rect.height || 360));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+
+    // Ego-centric radial layout: selected citizen at center, direct connections in inner ring, rest in outer ring
+    const directIds = new Set();
+    for (const e of edges) {
+      if (e.from === selectedId) directIds.add(e.to);
+      if (e.to === selectedId) directIds.add(e.from);
+    }
+    const inner = nodes.filter((n) => n.id !== selectedId && directIds.has(n.id));
+    const outer = nodes.filter((n) => n.id !== selectedId && !directIds.has(n.id));
+
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const r1 = Math.min(w, h) * 0.28;
+    const r2 = Math.min(w, h) * 0.43;
+
+    const pos = new Map();
+    pos.set(selectedId, { x: cx, y: cy });
+    inner.forEach((n, i) => {
+      const a = (i / Math.max(1, inner.length)) * Math.PI * 2 - Math.PI / 2;
+      pos.set(n.id, { x: cx + Math.cos(a) * r1, y: cy + Math.sin(a) * r1 });
+    });
+    outer.forEach((n, i) => {
+      const a = (i / Math.max(1, outer.length)) * Math.PI * 2 + 0.35;
+      pos.set(n.id, { x: cx + Math.cos(a) * r2, y: cy + Math.sin(a) * r2 });
+    });
+
+    const edgeColor = (kind) => {
+      switch (kind) {
+        case 'Spouse':
+        case 'Kin':
+          return '#f0c975';
+        case 'Friend':
+          return '#7ee09a';
+        case 'Suitor':
+          return '#f088b8';
+        case 'Mentor':
+        case 'Apprentice':
+        case 'Patron':
+        case 'Client':
+          return '#74c7ec';
+        case 'Rival':
+          return '#ef767a';
+        default:
+          return '#94a3b8';
+      }
+    };
+
+    // Draw edges
+    for (const e of edges) {
+      const p1 = pos.get(e.from);
+      const p2 = pos.get(e.to);
+      if (!p1 || !p2) continue;
+      const isFocus = e.from === selectedId || e.to === selectedId;
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(p1.x, p1.y);
+      ctx.lineTo(p2.x, p2.y);
+      ctx.strokeStyle = edgeColor(e.kind);
+      ctx.globalAlpha = e.freshness === 'stale' ? 0.32 : isFocus ? 0.88 : 0.38;
+      ctx.lineWidth = isFocus ? 2.2 : 1.2;
+      if (e.freshness === 'stale') ctx.setLineDash([4, 4]);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Draw nodes
+    this._nodePositions = [];
+    for (const n of nodes) {
+      const pt = pos.get(n.id);
+      if (!pt) continue;
+      const isSel = n.id === selectedId;
+      const radius = isSel ? 15 : n.is_councilor ? 11 : 9;
+      this._nodePositions.push({ id: n.id, x: pt.x, y: pt.y, r: radius + 6 });
+
+      ctx.save();
+      ctx.globalAlpha = n.freshness === 'stale' ? 0.58 : 1.0;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
+      ctx.fillStyle = isSel ? '#d4a853' : n.is_councilor ? '#a77ce8' : '#2c3d55';
+      ctx.fill();
+      ctx.lineWidth = isSel ? 2.5 : 1.5;
+      ctx.strokeStyle = n.freshness === 'stale' ? '#c9a684' : '#f4e4bd';
+      if (n.freshness === 'stale') ctx.setLineDash([3, 3]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.font = `${isSel ? 'bold ' : ''}11px system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#f2ede2';
+      const shortName = n.name.split(' ')[0];
+      ctx.fillText(shortName, pt.x, pt.y + radius + 13);
+      ctx.restore();
+    }
+
+    canvas.onclick = (ev) => {
+      const r = canvas.getBoundingClientRect();
+      const mx = ev.clientX - r.left;
+      const my = ev.clientY - r.top;
+      for (const hit of this._nodePositions) {
+        if (Math.hypot(mx - hit.x, my - hit.y) <= hit.r) {
+          this.selectedWebNodeId = hit.id;
+          this.render();
+          break;
+        }
+      }
+    };
+  }
+
+  renderCivicCharter(container, nb) {
+    if (!nb.civic_charter_unlocked) {
+      container.innerHTML = `
+        <div class="card">
+          <div class="card-title">Civic Charter Not Yet Inspected</div>
+          <p class="meta" style="color:var(--text);line-height:1.5;">
+            You haven't reviewed the city's official Charter yet. Walk inside the <strong>${nb.council_hall_name}</strong>
+            or Guild Hall, or speak with a Councilor, Guildmaster, Guard, or Archivist about <strong>Guilds &amp; Council</strong> to record the city's power structure here.
+          </p>
+        </div>
+      `;
+      return;
+    }
+
+    container.innerHTML = `
+      <div class="stat-row"><span>Civic Treasury</span><strong>${nb.civic_treasury}s</strong></div>
+      <div class="stat-row"><span>Weekly Council Session (Every 5 Days)</span><strong>${nb.days_until_council === 0 ? 'Convenes TODAY at 10:30' : `In ${nb.days_until_council} days`} inside ${nb.council_hall_name}</strong></div>
+      <div class="stat-row"><span>Upcoming Agenda Motion</span><strong>${nb.pending_edict_title}</strong></div>
+
+      <h3>Active Civic Edicts (Lobby for 8s)</h3>
+      ${(nb.edicts || [])
+        .map(
+          (ed) => `
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title">${ed.title}</span>
+              <span class="badge ${ed.active ? 'edict-on' : 'edict-off'}">${ed.active ? 'ACTIVE' : 'INACTIVE'}</span>
+            </div>
+            <div class="meta">${ed.description}</div>
+            <div style="margin-top:6px;display:flex;gap:6px;align-items:center;">
+              <button class="btn-secondary" data-lobby="${ed.id}" data-support="1">Petition For (8s)</button>
+              <button class="btn-secondary" data-lobby="${ed.id}" data-support="0">Petition Against (8s)</button>
+              ${ed.player_lobby !== 0 ? `<span class="meta" style="margin:0;">Your sway: <strong>${ed.player_lobby > 0 ? '+' : ''}${ed.player_lobby}</strong></span>` : ''}
+            </div>
+          </div>
+        `
+        )
+        .join('')}
+
+      <h3>City Council Seats</h3>
+      ${(nb.council || [])
+        .map(
+          (s) => `
+          <div class="stat-row">
+            <span><strong>${s.title}</strong> (${s.faction})</span>
+            <span>${s.holder_name}</span>
+          </div>
+        `
+        )
+        .join('')}
+
+      <h3>Guilds, Orders &amp; Great Dynastic Houses</h3>
+      ${(nb.factions || [])
+        .map(
+          (f) => `
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title">${f.name} <small style="color:var(--muted);">(${f.kind})</small></span>
+              <span class="badge">Influence ${f.influence}% • Your Standing ${f.player_standing >= 0 ? '+' : ''}${f.player_standing}</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill" style="width:${f.influence}%"></div></div>
+            <div class="meta">
+              Leader: <strong>${f.leader_name}</strong> • HQ: ${f.hq_name} • ${f.members_count} members • Treasury ${f.treasury}s
+              <br/>Agenda: ${f.agenda}
+              ${f.rivals && f.rivals.length ? `<br/>Rivals: <span style="color:var(--danger);">${f.rivals.join(', ')}</span>` : ''}
+            </div>
+          </div>
+        `
+        )
+        .join('')}
+
+      ${nb.council_history && nb.council_history.length > 0 ? `
+        <h3>Recent Weekly Council Decisions</h3>
+        ${nb.council_history
+          .map((h) => `<div class="stat-row"><span>Y${h.year} Day ${h.day}</span><span style="text-align:right;max-width:78%;">${h.summary}</span></div>`)
+          .join('')}
+      ` : ''}
+    `;
+
+    container.querySelectorAll('[data-lobby]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (this.hooks.onLobbyCouncil) {
+          this.hooks.onLobbyCouncil(btn.dataset.lobby, btn.dataset.support === '1');
+          setTimeout(() => this.refreshNotebook(), 250);
+        }
+      });
+    });
+  }
+
+  renderFavors(container, nb) {
+    const favors = nb.favors || [];
+    if (favors.length === 0) {
+      container.innerHTML = `<p class="meta">No active favors. Speak with citizens and check their <strong>Personal Favor Offered</strong> card to help advance their ambitions, earn silver, and build Guild/House standing.</p>`;
+      return;
+    }
+    container.innerHTML = favors
+      .map(
+        (f) => `
+        <div class="card" style="${f.completed ? 'opacity:0.6;' : ''}">
+          <div class="card-header">
+            <span class="card-title">${f.title}</span>
+            <span class="badge ${f.completed ? 'edict-off' : 'fresh'}">${f.completed ? 'COMPLETED' : `${f.reward_coin}s`}</span>
+          </div>
+          <div class="meta">
+            Patron: <strong>${f.patron_name}</strong> (${f.kind})
+            ${f.target_name ? ` • Target: <strong>${f.target_name}</strong>` : ''}
+            <br/>${f.description}
+          </div>
+        </div>
+      `
+      )
+      .join('');
   }
 }

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::sim::economy::{CityEconomy, HaulOrder, good_def};
+use crate::sim::politics::{ActiveFavor, CityPolitics, EdictKind, GoalKind, abs_day};
 use crate::sim::stage2_region::RegionHistory;
 use crate::sim::stage3_city::{BuildingKind, City, FixtureKind};
 use crate::sim::stage4_society::{Citizen, Education, KnownFact, Profession, Society};
@@ -32,6 +33,9 @@ pub enum Activity {
     TavernSocializing,
     VisitingFriend,
     Chatting,
+    CouncilSession,
+    Lobbying,
+    Courting,
     Patrolling,
     Strolling,
 }
@@ -51,6 +55,9 @@ impl Activity {
             Activity::TavernSocializing => "Socializing at the tavern",
             Activity::VisitingFriend => "Visiting a friend",
             Activity::Chatting => "Chatting on the street",
+            Activity::CouncilSession => "Attending City Council session",
+            Activity::Lobbying => "Lobbying at the Council hall",
+            Activity::Courting => "Courting at the tavern",
             Activity::Patrolling => "Patrolling the streets",
             Activity::Strolling => "Strolling the plaza",
         }
@@ -175,6 +182,15 @@ pub struct DialoguePayload {
     pub coin: i32,
     pub carried_item: Option<String>,
     pub satchel: Vec<(String, i32)>,
+    pub rank: String,
+    pub guild_name: Option<String>,
+    pub house_name: Option<String>,
+    pub council_title: Option<String>,
+    pub goal_title: Option<String>,
+    pub goal_progress: Option<u8>,
+    pub favor_offer: Option<ActiveFavor>,
+    pub deliverable_favors: Vec<ActiveFavor>,
+    pub notebook_updates: Vec<String>,
 }
 
 /// Pluggable dialogue phrasing interface: defaults to 100% deterministic offline phrasing
@@ -281,6 +297,7 @@ pub struct LiveWorld {
     pub agents: Vec<NpcAgent>,
     pub market: Vec<MarketGood>, // Legacy compatibility mirror synced from CityEconomy
     pub economy: CityEconomy,
+    pub politics: CityPolitics,
     pub players: HashMap<u64, PlayerAgent>,
     pub recent_feed: Vec<String>,
     pub rng: Rng,
@@ -467,6 +484,8 @@ impl LiveWorld {
             });
         }
 
+        let politics = CityPolitics::init(city, society, society.current_year, 14, &mut rng);
+        politics.sync_economy_modifiers(&mut economy);
         let market = build_market_mirror(&economy);
 
         let mut live = Self {
@@ -478,9 +497,10 @@ impl LiveWorld {
             agents,
             market,
             economy,
+            politics,
             players: HashMap::new(),
             recent_feed: vec![format!(
-                "Welcome to {}, Year {} (Spring). Bakers fired ovens before dawn, food carts are open on the plaza, and citizens are going about their day.",
+                "Welcome to {}, Year {} (Spring). Bakers fired ovens before dawn, food carts are open on the plaza, and the City Council convenes tomorrow (Day 15).",
                 city.name, society.current_year
             )],
             rng,
@@ -725,6 +745,10 @@ impl LiveWorld {
                 });
             }
         }
+        let cur_abs = abs_day(self.year, self.day_of_year);
+        if let Some(news) = self.politics.on_npc_chat(cid_i, cid_j, cur_abs, self.year, society) {
+            self.push_feed(news);
+        }
         true
     }
 
@@ -860,8 +884,23 @@ impl LiveWorld {
 
         let cur_min = self.minute_of_day;
         let cur_day = self.day_of_year;
+        let cur_abs = abs_day(self.year, cur_day);
         let global_hour = (cur_min / 60.0) % 24.0;
         let move_speed = (2.6 * (1.0 + (self.time_scale - 1.0).max(0.0) * 0.35)).min(9.0);
+
+        // Weekly City Council vote (once every 5 game days at ~11:45 inside the Keep / Council Hall!)
+        let is_council_day = self.politics.is_council_day(cur_day);
+        if is_council_day && global_hour >= 11.75 && self.politics.last_council_abs_day < cur_abs {
+            let rec = self.politics.run_council_session(
+                city,
+                society,
+                &mut self.economy,
+                self.year,
+                cur_day,
+                &mut self.rng,
+            );
+            self.push_feed(rec.summary);
+        }
 
         for idx in 0..self.agents.len() {
             let cid = self.agents[idx].citizen_id;
@@ -903,12 +942,23 @@ impl LiveWorld {
                 && self.agents[idx].ate_lunch_day != cur_day
                 && self.agents[idx].hunger > 34.0;
 
+            let is_councilor = self.politics.is_councilor(cid).is_some();
+            let goal_kind = self.politics.goals.get(&cid).map(|g| g.kind);
+            let council_hall_id = self.politics.council_hall_id;
+
             let (desired_act, desired_bldg): (Activity, Option<usize>) = if active_haul {
                 (Activity::Hauling, self.agents[idx].target_building)
             } else if active_chat && !is_night && !is_family_dinner_time {
                 (Activity::Chatting, self.agents[idx].target_building)
+            } else if is_council_day && is_councilor && (10.2..12.3).contains(&global_hour) {
+                // Weekly City Council assembly inside the Keep / Guild Hall!
+                (Activity::CouncilSession, Some(council_hall_id))
             } else if prof == Profession::Guard {
-                let night_watch = cid % 2 == 0;
+                let night_watch = if self.politics.edict_active(EdictKind::NightWatchExpansion) {
+                    cid % 4 != 0
+                } else {
+                    cid % 2 == 0
+                };
                 if night_watch {
                     if !(6.2..14.4).contains(&global_hour) {
                         (Activity::Patrolling, work_id.or(Some(home_id)))
@@ -967,6 +1017,15 @@ impl LiveWorld {
                 }
             } else if is_lunch_window && global_hour < shift_end {
                 (Activity::LunchBreak, None)
+            } else if (14.2..15.5).contains(&global_hour)
+                && matches!(
+                    goal_kind,
+                    Some(GoalKind::PassGuildEdict | GoalKind::WinCouncilSeat | GoalKind::AcquireShopCharter | GoalKind::UndermineRival)
+                )
+                && (cid % 3 == (cur_day as usize % 3))
+            {
+                // Embodied political lobbying inside the Keep / Council Hall!
+                (Activity::Lobbying, Some(council_hall_id))
             } else if global_hour >= shift_start && global_hour < shift_end && work_id.is_some() {
                 (Activity::Working, work_id)
             } else if global_hour >= 9.0 && global_hour < dinner_h {
@@ -985,8 +1044,10 @@ impl LiveWorld {
                     (Activity::Strolling, None)
                 }
             } else if global_hour >= dinner_h + 1.05 && global_hour < bed_h {
-                // Evening social: Tavern drinks & rumors OR visiting a friend's house OR quiet home rest
-                if !taverns.is_empty() && cid % 3 == 0 {
+                // Evening social: Courting at the Tavern, Tavern drinks & rumors, visiting a friend, or quiet home rest
+                if goal_kind == Some(GoalKind::CourtPartner) && !taverns.is_empty() {
+                    (Activity::Courting, Some(taverns[0]))
+                } else if !taverns.is_empty() && cid % 3 == 0 {
                     (Activity::TavernSocializing, Some(taverns[cid % taverns.len()]))
                 } else if let Some(fid) = first_friend.filter(|_| cid % 4 == 1) {
                     (Activity::VisitingFriend, Some(society.citizens[fid].home_id))
@@ -1187,6 +1248,36 @@ impl LiveWorld {
                                 self.agents[idx].station_timer = self.rng.range_f32(2.0, 4.5);
                                 self.assign_route(idx, gx, gz, None, city, &citizen_name);
                             }
+                        }
+                    }
+                    Activity::CouncilSession => {
+                        if let Some(bid) = desired_bldg {
+                            let bname = city.buildings[bid].name.clone();
+                            let seat_t = self.politics.is_councilor(cid).map(|s| s.title.as_str()).unwrap_or("Councilor");
+                            self.agents[idx].task_label = format!("Convening City Council ({seat_t}) at {bname}");
+                            self.agents[idx].station_timer = 14.0;
+                            self.route_to_building_counter(idx, bid, city, &citizen_name);
+                        }
+                    }
+                    Activity::Lobbying => {
+                        if let Some(bid) = desired_bldg {
+                            let bname = city.buildings[bid].name.clone();
+                            let gtitle = self.politics.goals.get(&cid).map(|g| g.title.as_str()).unwrap_or("civic business");
+                            self.agents[idx].task_label = format!("Lobbying inside {bname} ({gtitle})");
+                            self.agents[idx].station_timer = 8.0;
+                            self.route_to_building_counter(idx, bid, city, &citizen_name);
+                        }
+                    }
+                    Activity::Courting => {
+                        if let Some(bid) = desired_bldg {
+                            let bname = city.buildings[bid].name.clone();
+                            let target_n = self.politics.goals.get(&cid)
+                                .and_then(|g| g.target_citizen)
+                                .map(|tid| society.citizens[tid].given_name.clone())
+                                .unwrap_or_else(|| "a suitor".into());
+                            self.agents[idx].task_label = format!("Courting {target_n} at {bname}");
+                            self.agents[idx].station_timer = 9.0;
+                            self.route_to_building_counter(idx, bid, city, &citizen_name);
                         }
                     }
                     Activity::Hauling | Activity::Chatting => {}
@@ -1649,6 +1740,15 @@ impl LiveWorld {
                             }
                         }
                     }
+                    Activity::CouncilSession | Activity::Lobbying | Activity::Courting => {
+                        self.agents[idx].mood = (self.agents[idx].mood + dt_game_min * 0.18).min(100.0);
+                        if self.agents[idx].station_timer <= 0.0 {
+                            self.agents[idx].station_timer = 7.0;
+                            if let Some(bid) = self.agents[idx].target_building {
+                                let _ = self.try_start_indoor_chat(idx, bid, city, society);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1846,6 +1946,9 @@ impl LiveWorld {
                     });
                 }
             }
+            if let Some(news) = self.politics.on_npc_chat(cid_i, cid_j, cur_abs, self.year, society) {
+                self.push_feed(news);
+            }
         }
 
         // Sync market summary mirror
@@ -1880,6 +1983,26 @@ impl LiveWorld {
                 ));
             }
         }
+
+        // Advance political edicts, taxes, subsidies, skill growth & long-term citizen goals!
+        let pol_events = self.politics.on_new_day(
+            city,
+            society,
+            &mut self.economy,
+            self.year,
+            self.day_of_year,
+            &mut self.rng,
+        );
+        for ev in pol_events.into_iter().take(6) {
+            self.push_feed(ev);
+        }
+        if self.politics.is_council_day(self.day_of_year) {
+            let cname = city.buildings[self.politics.council_hall_id].name.clone();
+            self.push_feed(format!(
+                "Council Day! The City Council convenes today at 10:30 inside {cname} to debate '{}'.",
+                self.politics.pending_edict.title()
+            ));
+        }
     }
 
     pub fn talk_to_npc(
@@ -1892,17 +2015,25 @@ impl LiveWorld {
     ) -> Option<DialoguePayload> {
         let citizen = society.citizens.get(citizen_id)?;
         let agent = self.agents.iter().find(|a| a.citizen_id == citizen_id)?;
+        let cur_abs = abs_day(self.year, self.day_of_year);
 
-        let rep = if let Some(p) = self.players.get_mut(&player_id) {
+        let (rep, player_name) = if let Some(p) = self.players.get_mut(&player_id) {
             let entry = p.reputation.entry(citizen_id).or_insert(0);
             *entry = (*entry + 2).min(100);
-            *entry
+            (*entry, p.name.clone())
         } else {
-            0
+            (0, "Wayfarer".to_string())
         };
+
+        // Record Fog-of-War Social Notebook encounter & detect any stale-intel deltas!
+        let notebook_updates = self
+            .politics
+            .record_player_encounter(&player_name, citizen_id, topic, cur_abs, society);
 
         let matching: Vec<KnownFact> = if topic == "greeting" {
             citizen.facts.iter().filter(|f| f.category == "self").cloned().collect()
+        } else if matches!(topic, "ambitions" | "factions" | "gossip") {
+            Vec::new()
         } else {
             citizen.facts.iter().filter(|f| f.category == topic).cloned().collect()
         };
@@ -1915,17 +2046,131 @@ impl LiveWorld {
             }
         }
 
+        let rank_str = self.politics.citizen_rank(citizen_id).as_str().to_string();
+        let guild_name = self.politics.citizen_guild_name(citizen_id);
+        let house_name = self.politics.citizen_house_name(citizen_id);
+        let council_title = self.politics.is_councilor(citizen_id).map(|s| s.title.clone());
+        let goal_opt = self.politics.goals.get(&citizen_id).cloned();
+
         let shortage_hint = self.economy.shortages.last().map(|s| s.as_str());
-        let text = self.phraser.phrase(
-            citizen,
-            &agent.task_label,
-            topic,
-            &matching,
-            rep,
-            &city.name,
-            agent.mood,
-            shortage_hint,
-        );
+        let text = match topic {
+            "ambitions" => {
+                if let Some(ref g) = goal_opt {
+                    let pct = g.progress.round() as u8;
+                    let tone = if citizen.personality.honesty <= 30 && rep < 6 {
+                        "I don't lay my plans bare to every stranger, traveler, though word gets out: "
+                    } else if citizen.personality.ambition >= 70 {
+                        "I have no intention of standing still in this town. "
+                    } else {
+                        "If you must know what keeps me going each day — "
+                    };
+                    format!(
+                        "{tone}My foremost aim is to {} (about {pct}% of the way there). If an outsider like you can lend a hand, I won't forget it.",
+                        g.title
+                    )
+                } else {
+                    "Just hoping for a quiet season and a warm hearth, traveler.".into()
+                }
+            }
+            "factions" => {
+                let g_part = guild_name
+                    .as_ref()
+                    .map(|g| format!("I hold {rank_str} standing in the {g}."))
+                    .unwrap_or_else(|| "I walk outside the formal guilds.".into());
+                let h_part = house_name
+                    .as_ref()
+                    .map(|h| format!(" My blood belongs to {h}."))
+                    .unwrap_or_default();
+                let c_part = council_title
+                    .as_ref()
+                    .map(|ct| format!(" I sit on the City Council as {ct}."))
+                    .unwrap_or_default();
+                let days_left = self.politics.days_until_council(self.day_of_year);
+                let when = if days_left == 0 {
+                    "today".to_string()
+                } else if days_left == 1 {
+                    "tomorrow".to_string()
+                } else {
+                    format!("in {days_left} days")
+                };
+                format!(
+                    "{g_part}{h_part}{c_part} The Council meets {when} at {} to debate '{}'. Civic Treasury holds {}s.",
+                    city.buildings[self.politics.council_hall_id].name,
+                    self.politics.pending_edict.title(),
+                    self.politics.civic_treasury
+                )
+            }
+            "gossip" => {
+                let mut edges: Vec<&crate::sim::politics::RelationEdge> = self
+                    .politics
+                    .relations
+                    .values()
+                    .filter(|e| e.from == citizen_id)
+                    .collect();
+                edges.sort_by(|a, b| b.affinity.abs().cmp(&a.affinity.abs()));
+                if edges.is_empty() {
+                    "I mostly keep to myself these days, traveler. Try the tavern if you want sharper tongues.".into()
+                } else {
+                    let lines: Vec<String> = edges
+                        .into_iter()
+                        .take(3)
+                        .map(|e| {
+                            let other = society.citizens[e.to].full_name();
+                            if e.affinity >= 40 {
+                                format!("I think well of {other} ({}, affinity {:+}) — {}.", e.kind.as_str(), e.affinity, e.note)
+                            } else if e.affinity <= -20 {
+                                format!("Between us, there is no love lost with {other} ({}, affinity {:+}) — {}.", e.kind.as_str(), e.affinity, e.note)
+                            } else {
+                                format!("I deal with {other} ({}, trust {}/100, respect {}/100).", e.kind.as_str(), e.trust, e.respect)
+                            }
+                        })
+                        .collect();
+                    lines.join(" ")
+                }
+            }
+            _ => self.phraser.phrase(
+                citizen,
+                &agent.task_label,
+                topic,
+                &matching,
+                rep,
+                &city.name,
+                agent.mood,
+                shortage_hint,
+            ),
+        };
+
+        // Check for goal-linked Favor Offer or Deliverable Favors for this speaker!
+        let (has_active_from_patron, deliverable_favors) = self
+            .politics
+            .notebooks
+            .get(&player_name)
+            .map(|nb| {
+                let has = nb.favors.iter().any(|f| !f.completed && f.patron_id == citizen_id);
+                let deliv: Vec<ActiveFavor> = nb
+                    .favors
+                    .iter()
+                    .filter(|f| !f.completed && f.target_citizen == Some(citizen_id))
+                    .cloned()
+                    .collect();
+                (has, deliv)
+            })
+            .unwrap_or((false, Vec::new()));
+
+        let favor_offer = if !has_active_from_patron && deliverable_favors.is_empty() {
+            self.politics.build_favor_offer(citizen_id, city, society, cur_abs)
+        } else {
+            None
+        };
+
+        // Only reveal goal title in the speaker header once the player has actually learned it (Fog-of-War!)
+        let (revealed_goal_title, revealed_goal_progress) = self
+            .politics
+            .notebooks
+            .get(&player_name)
+            .and_then(|nb| nb.citizens.get(&citizen_id))
+            .map(|ki| (ki.observed_goal_title.clone(), ki.observed_goal_progress))
+            .unwrap_or((None, None));
 
         // Pull live real inventory from the NPC's Street Food Cart OR Workplace Shop!
         let mut shop_goods: Vec<(String, String, i32, i32)> = Vec::new();
@@ -1986,7 +2231,79 @@ impl LiveWorld {
             coin: citizen.coin,
             carried_item: agent.carried_item.clone(),
             satchel: agent.satchel.clone(),
+            rank: rank_str,
+            guild_name,
+            house_name,
+            council_title,
+            goal_title: revealed_goal_title,
+            goal_progress: revealed_goal_progress,
+            favor_offer,
+            deliverable_favors,
+            notebook_updates,
         })
+    }
+
+    pub fn accept_favor_for_player(&mut self, player_id: u64, citizen_id: usize, city: &City, society: &Society) -> Result<String, String> {
+        let pname = self
+            .players
+            .get(&player_id)
+            .map(|p| p.name.clone())
+            .ok_or_else(|| "Unknown player".to_string())?;
+        let cur_abs = abs_day(self.year, self.day_of_year);
+        let f = self.politics.accept_favor(&pname, citizen_id, city, society, cur_abs)?;
+        Ok(format!("Accepted favor: {} (Reward: {}s + faction standing).", f.title, f.reward_coin))
+    }
+
+    pub fn complete_favor_for_player(&mut self, player_id: u64, favor_id: u32, society: &mut Society) -> Result<String, String> {
+        let pname = self
+            .players
+            .get(&player_id)
+            .map(|p| p.name.clone())
+            .ok_or_else(|| "Unknown player".to_string())?;
+        let cur_abs = abs_day(self.year, self.day_of_year);
+
+        // If the favor requires supplying goods, check & deduct from player's satchel first!
+        let req_good = self
+            .politics
+            .notebooks
+            .get(&pname)
+            .and_then(|nb| nb.favors.iter().find(|f| f.id == favor_id && !f.completed))
+            .and_then(|f| f.good_id.clone().map(|g| (g, f.good_qty)));
+        if let Some((gid, qty)) = req_good {
+            let p = self.players.get_mut(&player_id).ok_or_else(|| "Unknown player".to_string())?;
+            let have = p.inventory.iter().find(|(k, _)| k == &gid).map(|(_, q)| *q).unwrap_or(0);
+            if have < qty {
+                return Err(format!("Need {qty}× {gid} in your satchel (you have {have})."));
+            }
+            if let Some(slot) = p.inventory.iter_mut().find(|(k, _)| k == &gid) {
+                slot.1 -= qty;
+            }
+            p.inventory.retain(|(_, q)| *q > 0);
+        }
+
+        let (fav, chronicle) = self.politics.complete_favor(&pname, favor_id, cur_abs, self.year, society)?;
+        if let Some(p) = self.players.get_mut(&player_id) {
+            p.coin += fav.reward_coin;
+            *p.reputation.entry(fav.patron_id).or_insert(0) += 10;
+        }
+        if let Some(ev) = chronicle {
+            self.push_feed(ev);
+        }
+        Ok(format!("Favor completed: '{}' (+{}s & Guild/House standing)!", fav.title, fav.reward_coin))
+    }
+
+    pub fn lobby_council_for_player(&mut self, player_id: u64, edict_str: &str, support: bool) -> Result<String, String> {
+        let edict = EdictKind::from_id_str(edict_str).ok_or_else(|| "Unknown civic edict".to_string())?;
+        let p = self.players.get_mut(&player_id).ok_or_else(|| "Unknown player".to_string())?;
+        if p.coin < 8 {
+            return Err("Filing a Council petition costs 8s (civic clerk's fee).".into());
+        }
+        p.coin -= 8;
+        let pname = p.name.clone();
+        let msg = self.politics.lobby_edict(&pname, edict, support);
+        self.politics.civic_treasury += 8;
+        self.push_feed(format!("{pname} filed a petition regarding '{}'.", edict.title()));
+        Ok(msg)
     }
 
     pub fn buy_good(&mut self, player_id: u64, good_id: &str, building_id: Option<usize>, cart_id: Option<usize>) -> Result<String, String> {
@@ -2084,7 +2401,14 @@ impl LiveWorld {
             };
             let is_working = matches!(
                 a.activity,
-                Activity::Working | Activity::TavernSocializing | Activity::Schooling | Activity::FamilyDinner | Activity::Chatting
+                Activity::Working
+                    | Activity::TavernSocializing
+                    | Activity::Schooling
+                    | Activity::FamilyDinner
+                    | Activity::Chatting
+                    | Activity::CouncilSession
+                    | Activity::Lobbying
+                    | Activity::Courting
             );
             let carried = a.carried_item.as_deref().unwrap_or("");
             npcs.push(Json::arr(vec![
@@ -2214,6 +2538,28 @@ impl DialoguePayload {
             fo.push_kv("confidence", Json::Int(f.confidence as i64));
             fo
         }).collect()));
+        o.push_kv("rank", Json::str(&self.rank));
+        o.push_kv("guild_name", self.guild_name.as_ref().map(|s| Json::str(s)).unwrap_or(Json::Null));
+        o.push_kv("house_name", self.house_name.as_ref().map(|s| Json::str(s)).unwrap_or(Json::Null));
+        o.push_kv("council_title", self.council_title.as_ref().map(|s| Json::str(s)).unwrap_or(Json::Null));
+        o.push_kv("goal_title", self.goal_title.as_ref().map(|s| Json::str(s)).unwrap_or(Json::Null));
+        o.push_kv("goal_progress", self.goal_progress.map(|p| Json::Int(p as i64)).unwrap_or(Json::Null));
+        o.push_kv("notebook_updates", Json::arr(self.notebook_updates.iter().map(|s| Json::str(s)).collect()));
+
+        let encode_favor = |f: &ActiveFavor| -> Json {
+            let mut fo = Json::obj();
+            fo.push_kv("id", Json::Int(f.id as i64));
+            fo.push_kv("patron_id", Json::Int(f.patron_id as i64));
+            fo.push_kv("kind", Json::str(f.kind.as_str()));
+            fo.push_kv("title", Json::str(&f.title));
+            fo.push_kv("description", Json::str(&f.description));
+            fo.push_kv("reward_coin", Json::Int(f.reward_coin as i64));
+            fo.push_kv("good_id", f.good_id.as_ref().map(|s| Json::str(s)).unwrap_or(Json::Null));
+            fo.push_kv("good_qty", Json::Int(f.good_qty as i64));
+            fo
+        };
+        o.push_kv("favor_offer", self.favor_offer.as_ref().map(encode_favor).unwrap_or(Json::Null));
+        o.push_kv("deliverable_favors", Json::arr(self.deliverable_favors.iter().map(encode_favor).collect()));
         o
     }
 }

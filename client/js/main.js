@@ -55,9 +55,34 @@ function wsSend(obj) {
   }
 }
 
-const archiveUI = new ArchiveUI(document.getElementById('archive-modal'), {});
+const archiveUI = new ArchiveUI(document.getElementById('archive-modal'), {
+  getPlayerName: () => playerNameInput.value.trim() || 'Wayfarer',
+  onSaveNote: async (citizenId, note) => {
+    const r = await fetch('/api/notebook/note', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        player: playerNameInput.value.trim() || 'Wayfarer',
+        citizen_id: citizenId,
+        note,
+      }),
+    });
+    if (r.ok) showToast('Saved note to Wayfarer\'s Notebook.');
+  },
+  onLobbyCouncil: (edict, support) => {
+    wsSend({ type: 'lobby_council', edict, support });
+  },
+});
 const dialogueUI = new DialogueUI(document.getElementById('dialogue-modal'), {
   onAskTopic: (citizenId, topic) => wsSend({ type: 'talk', citizen_id: citizenId, topic }),
+  onAcceptFavor: (citizenId) => {
+    wsSend({ type: 'accept_favor', citizen_id: citizenId });
+    setTimeout(() => wsSend({ type: 'talk', citizen_id: citizenId, topic: 'ambitions' }), 180);
+  },
+  onCompleteFavor: (favorId, citizenId) => {
+    wsSend({ type: 'complete_favor', favor_id: favorId });
+    setTimeout(() => wsSend({ type: 'talk', citizen_id: citizenId, topic: 'greeting' }), 180);
+  },
   onBuy: (goodId, buildingId, cartId, citizenId) => {
     wsSend({ type: 'buy', good_id: goodId, building_id: buildingId, cart_id: cartId });
     // Refresh speaker's trade counter right after purchase so real stock decrements visibly
@@ -201,6 +226,21 @@ async function openCityView(prefetchedCity = null, prefetchedSociety = null) {
               }
             })
             .catch(() => {});
+          // Stepping into the Keep or Guild Hall unlocks the public Civic Charter in the Wayfarer's Notebook!
+          if (ctx.building && (ctx.building.kind === 'Keep' || ctx.building.kind === 'Guild Hall')) {
+            fetch('/api/notebook/unlock_civic', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ player: playerNameInput.value.trim() || 'Wayfarer' }),
+            })
+              .then((r) => (r.ok ? r.json() : null))
+              .then((res) => {
+                if (res && res.newly_unlocked) {
+                  showToast('Inspected the Civic Charter — City Council & Factions unlocked in [J]!');
+                }
+              })
+              .catch(() => {});
+          }
         } else {
           renderCityHud();
         }
@@ -254,11 +294,11 @@ function renderCityHud() {
   const cart = (app.cityData.fixtures || []).find((f) => f.kind === 'food_cart');
   const landmarks = [
     ['Central Plaza', 0, 10, Math.PI],
+    doorStop('Keep (Council)', 'Keep'),
+    doorStop('Guild Hall', 'Guild Hall'),
     cart ? ['Food Cart', cart.x + Math.sin(cart.r) * 2.2, cart.z + Math.cos(cart.r) * 2.2, cart.r + Math.PI] : null,
     doorStop('Smithy', 'Smithy'),
     doorStop('Bakery', 'Bakery'),
-    doorStop('Weaver', 'Weaver\'s Hall'),
-    doorStop('Apothecary', 'Apothecary'),
     doorStop('Tavern', 'Tavern'),
     doorStop('Grand Archive', 'Civic Archive'),
   ].filter(Boolean);
@@ -305,6 +345,7 @@ function renderCityHud() {
     ${app.insideBuildingStock ? `
       <h3>${app.insideBuildingStock.kind === 'Residence' ? 'Home Pantry' : 'Shop Stockroom'}: ${app.insideBuildingStock.name}</h3>
       <div class="card">
+        ${app.insideBuildingStock.proprietor ? `<div class="stat-row"><span>Master Proprietor</span><strong>${app.insideBuildingStock.proprietor}</strong></div>` : ''}
         <div class="stat-row"><span>Treasury</span><strong>${app.insideBuildingStock.coin}s</strong></div>
         ${(app.insideBuildingStock.items || []).length > 0
           ? app.insideBuildingStock.items.map((i) => `<div class="stat-row"><span>${i.name}</span><strong>×${i.qty}</strong></div>`).join('')
@@ -472,9 +513,15 @@ function connectWs() {
       } else if (msg.type === 'dialogue') {
         dialogueUI.open(msg.payload);
         archiveUI.recordFacts(msg.payload.facts_learned);
+        if (archiveUI.isOpen && archiveUI.tab === 'notebook') {
+          archiveUI.refreshNotebook();
+        }
       } else if (msg.type === 'action_result') {
         showToast(msg.message);
         app._lastHud = 0;
+        if (archiveUI.isOpen && archiveUI.tab === 'notebook') {
+          archiveUI.refreshNotebook();
+        }
       } else if (msg.type === 'chat') {
         showToast(`${msg.from}: ${msg.text}`);
         app._lastHud = 0;

@@ -255,12 +255,72 @@ fn handle_api(stream: &mut TcpStream, req: &HttpRequest, state: &AppState) -> st
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(0);
             let w = state.world.read().unwrap();
-            if let (Some(city), Some(live)) = (w.city.as_ref(), w.live.as_ref()) {
-                if let Some(j) = live.economy.building_stock_json(city, bid) {
+            if let (Some(city), Some(soc), Some(live)) = (w.city.as_ref(), w.society.as_ref(), w.live.as_ref()) {
+                if let Some(mut j) = live.economy.building_stock_json(city, bid) {
+                    if let Some(&owner_cid) = live.politics.shop_owners.get(&bid) {
+                        j.push_kv("proprietor", Json::str(soc.citizens[owner_cid].full_name()));
+                    }
                     return write_json(stream, "200 OK", &j.encode());
                 }
             }
             write_json(stream, "404 Not Found", "{\"error\":\"Building not found\"}")
+        }
+        ("GET", "/api/notebook") => {
+            let player_name = req
+                .query
+                .get("player")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Wayfarer");
+            let w = state.world.read().unwrap();
+            if let (Some(city), Some(soc), Some(live)) = (w.city.as_ref(), w.society.as_ref(), w.live.as_ref()) {
+                let nb = live
+                    .politics
+                    .notebook_json(player_name, city, soc, live.year, live.day_of_year);
+                return write_json(stream, "200 OK", &nb.encode());
+            }
+            write_json(stream, "404 Not Found", "{\"error\":\"Live world not active\"}")
+        }
+        ("POST", "/api/notebook/note") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let parsed = Json::parse(&body_str).unwrap_or_else(|_| Json::obj());
+            let player_name = parsed
+                .get("player")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Wayfarer")
+                .to_string();
+            let cid = parsed.get("citizen_id").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let note = parsed.get("note").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let mut w = state.world.write().unwrap();
+            if let Some(ref mut live) = w.live {
+                let cur_abs = sim::politics::abs_day(live.year, live.day_of_year);
+                live.politics.set_player_note(&player_name, cid, note, cur_abs);
+                return write_json(stream, "200 OK", "{\"ok\":true}");
+            }
+            write_json(stream, "404 Not Found", "{\"error\":\"Live world not active\"}")
+        }
+        ("POST", "/api/notebook/unlock_civic") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let parsed = Json::parse(&body_str).unwrap_or_else(|_| Json::obj());
+            let player_name = parsed
+                .get("player")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Wayfarer")
+                .to_string();
+            let mut w = state.world.write().unwrap();
+            if let Some(ref mut live) = w.live {
+                let cur_abs = sim::politics::abs_day(live.year, live.day_of_year);
+                let first = live.politics.unlock_civic_charter(&player_name, cur_abs);
+                let mut o = Json::obj();
+                o.push_kv("ok", Json::Bool(true));
+                o.push_kv("newly_unlocked", Json::Bool(first));
+                return write_json(stream, "200 OK", &o.encode());
+            }
+            write_json(stream, "404 Not Found", "{\"error\":\"Live world not active\"}")
         }
         ("GET", "/api/citizen") => {
             let cid = req
@@ -552,6 +612,45 @@ fn handle_ws_command(client_id: u64, json: &Json, sender: &WsSender, state: &App
             if let Some(ref mut lv) = w.live {
                 lv.time_scale = scale;
             }
+        }
+        "accept_favor" => {
+            let cid = json.get("citizen_id").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let res = {
+                let mut w = state.world.write().unwrap();
+                let World { city, society, live, .. } = &mut *w;
+                if let (Some(c), Some(s), Some(l)) = (city.as_ref(), society.as_ref(), live.as_mut()) {
+                    l.accept_favor_for_player(client_id, cid, c, s)
+                } else {
+                    Err("City not live".into())
+                }
+            };
+            send_action_result(sender, res);
+        }
+        "complete_favor" => {
+            let favor_id = json.get("favor_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let res = {
+                let mut w = state.world.write().unwrap();
+                let World { society, live, .. } = &mut *w;
+                if let (Some(s), Some(l)) = (society.as_mut(), live.as_mut()) {
+                    l.complete_favor_for_player(client_id, favor_id, s)
+                } else {
+                    Err("City not live".into())
+                }
+            };
+            send_action_result(sender, res);
+        }
+        "lobby_council" => {
+            let edict = json.get("edict").and_then(|v| v.as_str()).unwrap_or("");
+            let support = json.get("support").and_then(|v| v.as_bool()).unwrap_or(true);
+            let res = {
+                let mut w = state.world.write().unwrap();
+                if let Some(ref mut lv) = w.live {
+                    lv.lobby_council_for_player(client_id, edict, support)
+                } else {
+                    Err("City not live".into())
+                }
+            };
+            send_action_result(sender, res);
         }
         _ => {}
     }

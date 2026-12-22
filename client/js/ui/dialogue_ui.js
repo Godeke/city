@@ -22,21 +22,36 @@ export class DialogueUI {
     if (!d) return;
     const topics = [
       ['greeting', 'Intro'],
-      ['family', 'Family & Ancestors'],
-      ['work', 'Work & Craft'],
-      ['history', 'City History'],
+      ['ambitions', 'Ambitions'],
+      ['factions', 'Guilds & Council'],
+      ['gossip', 'Gossip & Ties'],
+      ['family', 'Family'],
+      ['work', 'Work'],
+      ['history', 'History'],
       ['distant', 'Distant Lands'],
-      ['rumors', 'Local Rumors'],
+      ['rumors', 'Rumors'],
     ];
 
     const satchelList = (d.satchel || []).map((s) => `${s.name} ×${s.qty}`).join(', ');
     const carryText = d.carried_item ? `Carrying: ${d.carried_item.replace('_', ' ')}` : null;
+
+    const affiliations = [
+      d.council_title ? `<span class="badge council">${d.council_title}</span>` : null,
+      d.guild_name ? `<span class="badge">${d.rank || 'Member'} • ${d.guild_name}</span>` : null,
+      d.house_name ? `<span class="badge aging">${d.house_name}</span>` : null,
+    ].filter(Boolean).join(' ');
 
     this.el.innerHTML = `
       <div class="modal-header">
         <div>
           <div class="modal-title">${d.speaker_name}</div>
           <div class="meta">${d.profession} • ${d.activity} • Traits: ${d.traits.join(', ')}</div>
+          ${affiliations ? `<div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:5px;">${affiliations}</div>` : ''}
+          ${d.goal_title ? `
+            <div class="meta" style="color:var(--gold-bright);margin-top:4px;">
+              Known Ambition: <strong>${d.goal_title}</strong> (${d.goal_progress ?? 0}%)
+            </div>
+          ` : ''}
           <div class="meta" style="color:var(--text);margin-top:4px;">
             Mood <strong>${Math.round(d.mood ?? 75)}%</strong> •
             Hunger <strong>${Math.round(d.hunger ?? 20)}%</strong> •
@@ -62,6 +77,50 @@ export class DialogueUI {
           )
           .join('')}
       </div>
+
+      ${d.notebook_updates && d.notebook_updates.length > 0 ? `
+        <div class="delta-banner">
+          <strong>Notebook Updated:</strong> ${d.notebook_updates.join(' · ')}
+        </div>
+      ` : ''}
+
+      ${d.deliverable_favors && d.deliverable_favors.length > 0 ? `
+        <div class="favor-box">
+          <div class="facts-title">Active Favor — Ready to Deliver</div>
+          ${d.deliverable_favors
+            .map(
+              (f) => `
+              <div class="card">
+                <div class="card-header">
+                  <span class="card-title">${f.title}</span>
+                  <span class="badge">+${f.reward_coin}s</span>
+                </div>
+                <div class="meta">${f.description}</div>
+                <div style="margin-top:6px;">
+                  <button class="btn-primary" data-complete-favor="${f.id}">Complete Favor</button>
+                </div>
+              </div>
+            `
+            )
+            .join('')}
+        </div>
+      ` : ''}
+
+      ${d.favor_offer ? `
+        <div class="favor-box">
+          <div class="facts-title">Personal Favor Offered (${d.favor_offer.kind})</div>
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title">${d.favor_offer.title}</span>
+              <span class="badge">${d.favor_offer.reward_coin}s + Standing</span>
+            </div>
+            <div class="meta">${d.favor_offer.description}</div>
+            <div style="margin-top:6px;">
+              <button class="btn-secondary" id="dlg-accept-favor">Accept Favor</button>
+            </div>
+          </div>
+        </div>
+      ` : ''}
 
       ${d.facts_learned && d.facts_learned.length > 0 ? `
         <div class="facts-box">
@@ -106,6 +165,19 @@ export class DialogueUI {
     this.el.querySelectorAll('[data-topic]').forEach((btn) => {
       btn.addEventListener('click', () => {
         if (this.hooks.onAskTopic) this.hooks.onAskTopic(d.citizen_id, btn.dataset.topic);
+      });
+    });
+    const accBtn = this.el.querySelector('#dlg-accept-favor');
+    if (accBtn) {
+      accBtn.addEventListener('click', () => {
+        if (this.hooks.onAcceptFavor) this.hooks.onAcceptFavor(d.citizen_id);
+      });
+    }
+    this.el.querySelectorAll('[data-complete-favor]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (this.hooks.onCompleteFavor) {
+          this.hooks.onCompleteFavor(Number(btn.dataset.completeFavor), d.citizen_id);
+        }
       });
     });
     this.el.querySelectorAll('[data-buy]').forEach((btn) => {

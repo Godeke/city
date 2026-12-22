@@ -105,6 +105,8 @@ pub struct CityEconomy {
     pub total_deliveries: u64,
     pub total_meals_eaten: u64,
     pub total_family_dinners: u64,
+    pub tax_modifier: i32,                        // +1s when Market Tax edict is active
+    pub bread_subsidy_active: bool,               // -1s on bread & stew when Bread Subsidy is active
 }
 
 impl CityEconomy {
@@ -213,6 +215,8 @@ impl CityEconomy {
             total_deliveries: 0,
             total_meals_eaten: 0,
             total_family_dinners: 0,
+            tax_modifier: 0,
+            bread_subsidy_active: false,
         }
     }
 
@@ -222,11 +226,11 @@ impl CityEconomy {
         b_sum + c_sum
     }
 
-    /// Scarcity-adjusted dynamic price (nudges +1..+4s when city stock is tight, -1s when abundant).
+    /// Scarcity & Civic-Edict adjusted dynamic price.
     pub fn dynamic_price(&self, good: &str) -> i32 {
         let base = good_def(good).map(|d| d.base_price).unwrap_or(4);
         let qty = self.total_city_qty(good);
-        if qty < 15 {
+        let scarcity_price = if qty < 15 {
             base + 3
         } else if qty < 35 {
             base + 1
@@ -234,7 +238,9 @@ impl CityEconomy {
             (base - 1).max(1)
         } else {
             base
-        }
+        };
+        let subsidy = if self.bread_subsidy_active && matches!(good, "bread" | "stew") { -1 } else { 0 };
+        (scarcity_price + self.tax_modifier + subsidy).max(1)
     }
 
     /// Run one workshop craft step when a worker finishes a station cycle; returns `Err(missing_good)` if inputs are short.

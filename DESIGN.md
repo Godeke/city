@@ -84,6 +84,22 @@ All stages are strictly deterministic from a 64-bit world seed (`SplitMix64` / `
   - Investigative journal (collected facts, discovered family links, map pins, archive excerpts).
   - Foundational economic/civic & survival hooks: player coin purse, inventory, buying food/goods from merchants, hunger/stamina/rest, reputation per citizen & faction, and guards responding to disturbances.
 
+### Stage 5B — Living Society, Power Structures, Ambitions & Fog-of-War Notebook
+Building atop the physical supply chain and generational society, citizens become social and political actors with long-term agency:
+- **Civic Charter, Guilds & Great Houses**:
+  - **City Council**: Convenes physically in the Keep / Guild Hall once per 5-day game week (Days 5, 10, 15, 20, 25, 30) with seats for the Chief Steward, Guildmasters (Craft Guild, Provisions & Bakers Guild, Merchant Consortium), Captain of the Watch, and Chief Archivist.
+  - **Real Civic & Economic Levers**: Active Council edicts directly affect the simulation — *Market Tax / Caravan Tariff* (Civic Treasury & dynamic prices), *Bread Subsidy / Grain Reserve* (famine mitigation), *Night Watch Expansion* (patrol cadence & security), and *Guild Apprenticeship Charter* (skill growth & Mastership pace) — alongside shop Master Proprietor ownership and succession.
+  - **3–4 Great Dynastic Houses**: Anchored to the city's oldest multi-generation lineages from Stage 4, each with a House Head, prestige/influence, allied/rival houses, and competing civic agendas.
+- **Multi-Axis, Live-Evolving Relationship Graph**:
+  - Directed edges `(from → to)` storing `affinity (-100..+100)`, `trust (0..100)`, `respect (0..100)`, and typed ties (`Kin`, `Friend`, `Rival`, `Mentor/Apprentice`, `Patron/Client`, `Suitor/Spouse`).
+  - Relationships shift live during chats, trades, shortages, favors, and Council votes — driving observable life transitions (friendships, courtships & marriages, apprentice promotions to Journeyman/Master, feuds, and reconciliations).
+- **Personality-Driven Long-Term Goals & Embodied 3D Actions**:
+  - Citizens choose a primary long-term goal from their 6 heritable traits, rank, coin, and relationships (*Earn Mastership*, *Acquire a Shop Charter*, *Win a Council Seat*, *Pass a Guild Edict*, *Court a Partner*, *Sponsor a Youth*, *Settle or Escalate a Feud*, *Secure Household Pantry*) and weave embodied steps into their daily schedules (Council sessions, Guild Hall lobbying, courtship strolls/tavern evenings, mentoring, whispering campaigns).
+- **Outsider Catalyst & Layered Fog-of-War Social Notebook**:
+  - Players remain outsider Wayfarers who can accept concrete **Favors** tied to an NPC's active goal (deliver petitions, supply scarce goods, vouch for a suitor/apprentice, spread or quiet rumors) to build Guild/House standing and influence outcomes.
+  - **Fog-of-War Social Web & Staleness**: Public civic info (Council roster, Guilds/Houses, active Edicts) unlocks upon visiting the Keep/Guild Hall or asking around; personal goals, relationship edges, and grievances start **unknown** and fill into the player's clickable relationship web only as the player meets people or gathers rumors.
+  - Every discovered record is stamped with the **day observed** and snapshot values; entries visibly age into *Unverified / Stale* as game weeks pass without fresh intel, highlight **deltas** when refreshed, and support **custom free-text Wayfarer notes** per citizen persisted in `snapshot.bin`.
+
 ---
 
 ## 4. Repository Layout
