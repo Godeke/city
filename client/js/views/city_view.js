@@ -2,6 +2,7 @@ import * as THREE from '/vendor/three.module.min.js';
 import { buildPropMesh } from '/js/views/interior_props.js';
 import { getCityTextures, scaleBoxUVs, scalePlaneUVs } from '/js/views/textures.js';
 import { createCharacterMesh } from '/js/views/character_mesh.js';
+import { buildBuildingSignage } from '/js/views/signage.js';
 
 function rgb(arr) {
   return new THREE.Color(arr[0] / 255, arr[1] / 255, arr[2] / 255);
@@ -672,12 +673,9 @@ export class CityView {
         }
       }
 
-      // Civic signboard / lantern outside notable public buildings
-      if (b.kind !== 'Residence' && b.kind !== 'Farmstead') {
-        const sign = makeLabelSprite(b.name, 'rgba(15,20,29,0.78)', b.kind === 'Civic Archive' ? '#8cc8f5' : '#f0ca78');
-        sign.position.set(0, topY + 2.4, 0);
-        grp.add(sign);
-      }
+      // Integrated 3D architectural signage: wrought-iron hanging trade emblems + carved lintel nameboards
+      const signage = buildBuildingSignage(b, w, d, doorH);
+      grp.add(signage);
 
       // Register solid OBB colliders for all 5 wall pieces (leaving the 1.9m front doorway open!)
       const bCos = Math.cos(b.facing);

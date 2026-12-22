@@ -100,6 +100,11 @@ Building atop the physical supply chain and generational society, citizens becom
   - **Fog-of-War Social Web & Staleness**: Public civic info (Council roster, Guilds/Houses, active Edicts) unlocks upon visiting the Keep/Guild Hall or asking around; personal goals, relationship edges, and grievances start **unknown** and fill into the player's clickable relationship web only as the player meets people or gathers rumors.
   - Every discovered record is stamped with the **day observed** and snapshot values; entries visibly age into *Unverified / Stale* as game weeks pass without fresh intel, highlight **deltas** when refreshed, and support **custom free-text Wayfarer notes** per citizen persisted in `snapshot.bin`.
 
+### Stage 5C — Integrated Architectural Signage, Building Lineages & Business Succession
+- **In-World Architectural Signage**: Replaces floating roof labels with projecting wrought-iron hanging trade signs (double-sided illustrated medieval emblems readable at a glance regardless of literacy) beside entrances, carved wooden door-lintel nameboards displaying the business name, and modest street-number / Great House crest plaques on residences and dynastic seats.
+- **Multi-Generation Proprietorship & Weighted Succession**: Tracks historical Master Proprietors across Stage 4 generations and live Stage 5 transfers (`Founded`, `Inherited (Kin)`, `Trusted Apprentice`, `Guild Charter`). Succession scores adult kin against shop coworkers/apprentices so a highly skilled, trustworthy apprentice can override an unskilled or untrustworthy family heir — seeding automatic `Coworker` edges, live **Heir Apparent** designations, contested succession rivalries, and workplace gossip.
+- **Layered Building Inspection & Fog-of-War**: Reading a sign or stepping inside immediately reveals public facts (business name, era, current Master Proprietor, staff/residents, stockroom) and logs the building in the Wayfarer's Notebook (`Buildings & Shops` tab); inspecting the interior charter, speaking with staff, or visiting the Grand Archive unlocks the multi-generation past-proprietor chain, Heir Apparent rationale, and succession tensions.
+
 ---
 
 ## 4. Repository Layout

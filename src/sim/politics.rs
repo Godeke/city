@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::sim::economy::CityEconomy;
 use crate::sim::stage3_city::{BuildingKind, City};
-use crate::sim::stage4_society::{Education, KnownFact, LifeEvent, Profession, Society};
+use crate::sim::stage4_society::{Education, KnownFact, LifeEvent, OwnershipRecord, Profession, Society};
 use crate::util::binary::{BinReader, BinWriter};
 use crate::util::json::Json;
 use crate::util::rng::Rng;
@@ -167,6 +167,7 @@ pub enum RelationKind {
     Patron = 7,
     Client = 8,
     Rival = 9,
+    Coworker = 10,
 }
 
 impl RelationKind {
@@ -182,6 +183,7 @@ impl RelationKind {
             RelationKind::Patron => "Patron",
             RelationKind::Client => "Client",
             RelationKind::Rival => "Rival",
+            RelationKind::Coworker => "Coworker",
         }
     }
 
@@ -196,6 +198,7 @@ impl RelationKind {
             7 => RelationKind::Patron,
             8 => RelationKind::Client,
             9 => RelationKind::Rival,
+            10 => RelationKind::Coworker,
             _ => RelationKind::Acquaintance,
         }
     }
@@ -352,6 +355,32 @@ pub struct KnownEdgeIntel {
     pub last_delta_note: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct HeirEvaluation {
+    pub heir_id: usize,
+    pub heir_name: String,
+    pub heir_reason: String,
+    pub heir_score: i32,
+    pub runner_up_id: Option<usize>,
+    pub runner_up_name: Option<String>,
+    pub runner_up_reason: Option<String>,
+    pub runner_up_score: Option<i32>,
+    pub contested: bool,
+    pub apprentice_overrides_kin: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct KnownBuildingIntel {
+    pub building_id: usize,
+    pub first_visited_day: u32,
+    pub last_observed_day: u32,
+    pub deep_unlocked: bool,
+    pub observed_proprietor: Option<String>,
+    pub observed_heir: Option<String>,
+    pub last_delta_note: Option<String>,
+    pub player_note: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PlayerNotebook {
     pub civic_charter_unlocked: bool,
@@ -359,6 +388,7 @@ pub struct PlayerNotebook {
     pub faction_standing: HashMap<usize, i32>, // faction_id -> -50..=100
     pub citizens: HashMap<usize, KnownCitizenIntel>,
     pub edges: HashMap<(usize, usize), KnownEdgeIntel>,
+    pub buildings: HashMap<usize, KnownBuildingIntel>,
     pub favors: Vec<ActiveFavor>,
     pub next_favor_id: u32,
 }
@@ -371,6 +401,7 @@ impl PlayerNotebook {
             faction_standing: HashMap::new(),
             citizens: HashMap::new(),
             edges: HashMap::new(),
+            buildings: HashMap::new(),
             favors: Vec::new(),
             next_favor_id: 1,
         }
@@ -398,6 +429,7 @@ pub struct CityPolitics {
     pub player_lobby_bias: HashMap<EdictKind, i32>, // +/- influence from player petitions
     pub last_council_abs_day: u32,
     pub shop_owners: HashMap<usize, usize>,         // building_id -> citizen_id
+    pub ownership_history: HashMap<usize, Vec<OwnershipRecord>>, // Multi-generation building proprietorship history!
     pub citizen_ranks: HashMap<usize, GuildRank>,   // citizen_id -> GuildRank
     pub citizen_guild: HashMap<usize, usize>,       // citizen_id -> faction_id (Guild/CivicOrder)
     pub citizen_house: HashMap<usize, usize>,       // citizen_id -> faction_id (GreatHouse)
@@ -604,26 +636,42 @@ impl CityPolitics {
             citizen_ranks.insert(cid, rank);
         }
 
-        // 4. Assign Shop Proprietors (highest-ranked / most skilled worker in each workplace)
+        // 4. Sync Shop Proprietors from Stage 4's multi-generation building_history (falling back to top worker if vacant)
+        let mut ownership_history = society.building_history.clone();
         let mut shop_owners: HashMap<usize, usize> = HashMap::new();
         for b in &city.buildings {
             if !b.kind.is_workplace() {
                 continue;
             }
-            let best = society
-                .living_ids
-                .iter()
-                .copied()
-                .filter(|&cid| society.citizens[cid].workplace_id == Some(b.id))
-                .max_by_key(|&cid| {
-                    let c = &society.citizens[cid];
-                    let rscore = (*citizen_ranks.get(&cid).unwrap_or(&GuildRank::Apprentice) as i32) * 50;
-                    rscore + c.craft_skill as i32 + c.lore_skill as i32 / 2 + (c.age(year) as i32) / 2
-                });
-            if let Some(owner_cid) = best {
+            let hist_owner = ownership_history
+                .get(&b.id)
+                .and_then(|h| h.last())
+                .filter(|r| r.to_year.is_none() && society.citizens[r.owner_id].is_alive())
+                .map(|r| r.owner_id);
+            let owner_opt = hist_owner.or_else(|| {
+                society
+                    .living_ids
+                    .iter()
+                    .copied()
+                    .filter(|&cid| society.citizens[cid].workplace_id == Some(b.id))
+                    .max_by_key(|&cid| {
+                        let c = &society.citizens[cid];
+                        let rscore = (*citizen_ranks.get(&cid).unwrap_or(&GuildRank::Apprentice) as i32) * 50;
+                        rscore + c.craft_skill as i32 + c.lore_skill as i32 / 2 + (c.age(year) as i32) / 2
+                    })
+            });
+            if let Some(owner_cid) = owner_opt {
                 shop_owners.insert(b.id, owner_cid);
-                // Proprietors are always Masters!
                 citizen_ranks.insert(owner_cid, GuildRank::Master);
+                if hist_owner.is_none() {
+                    ownership_history.entry(b.id).or_default().push(OwnershipRecord {
+                        owner_id: owner_cid,
+                        owner_name: society.citizens[owner_cid].full_name(),
+                        from_year: year,
+                        to_year: None,
+                        how_acquired: "Guild Charter".into(),
+                    });
+                }
             }
         }
 
@@ -772,6 +820,35 @@ impl CityPolitics {
                 }
             }
         }
+        // Automatic Coworker edges between all peer staff sharing a workplace!
+        let mut by_workplace: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &cid in &society.living_ids {
+            if let Some(wid) = society.citizens[cid].workplace_id {
+                by_workplace.entry(wid).or_default().push(cid);
+            }
+        }
+        for (wid, workers) in by_workplace {
+            let wname = city.buildings[wid].name.clone();
+            for i in 0..workers.len() {
+                for j in (i + 1)..workers.len() {
+                    let a = workers[i];
+                    let b = workers[j];
+                    let pa = &society.citizens[a].personality;
+                    let pb = &society.citizens[b].personality;
+                    let compat = 24
+                        - ((pa.honesty as i32 - pb.honesty as i32).abs() / 5)
+                        - ((pa.greed as i32 - pb.greed as i32).abs() / 6)
+                        + ((pa.empathy as i32 + pb.empathy as i32) / 14);
+                    let aff = compat.clamp(-18, 52) as i16;
+                    let tr = (42 + compat / 2).clamp(18, 78) as u8;
+                    let resp = (44 + (society.citizens[b].craft_skill as i32) / 4).clamp(25, 82) as u8;
+                    let note = format!("Coworker at {wname}");
+                    insert_edge(a, b, aff, tr, resp, RelationKind::Coworker, &note);
+                    let resp_ba = (44 + (society.citizens[a].craft_skill as i32) / 4).clamp(25, 82) as u8;
+                    insert_edge(b, a, aff, tr, resp_ba, RelationKind::Coworker, &note);
+                }
+            }
+        }
         // Connect Councilors to one another (respect/cautious politics)
         for i in 0..council.len() {
             for j in 0..council.len() {
@@ -809,6 +886,7 @@ impl CityPolitics {
             player_lobby_bias: HashMap::new(),
             last_council_abs_day: cur_abs.saturating_sub(day_of_year % 5),
             shop_owners,
+            ownership_history,
             citizen_ranks,
             citizen_guild,
             citizen_house,
@@ -823,7 +901,161 @@ impl CityPolitics {
             pol.goals.insert(cid, goal);
         }
 
+        // 8. Seed live Succession Tensions where a trusted apprentice edges out an owner's child (or vice versa in a close race)!
+        let owned_shops: Vec<(usize, usize)> = pol.shop_owners.iter().map(|(&b, &o)| (b, o)).collect();
+        for (bid, _oid) in owned_shops {
+            if let Some(eval) = pol.evaluate_succession(bid, city, society) {
+                if eval.contested {
+                    if let Some(rid) = eval.runner_up_id {
+                        let bname = city.buildings[bid].name.clone();
+                        let hname = eval.heir_name.clone();
+                        // Create a subtle succession rivalry edge between runner-up and heir apparent
+                        if let Some(edge) = pol.relations.get_mut(&(rid, eval.heir_id)) {
+                            if !matches!(edge.kind, RelationKind::Spouse) {
+                                edge.affinity = (edge.affinity - 26).max(-80);
+                                edge.note = format!("Contested heir tension over {bname}");
+                            }
+                        } else {
+                            pol.relations.insert((rid, eval.heir_id), RelationEdge {
+                                from: rid,
+                                to: eval.heir_id,
+                                affinity: -28,
+                                trust: 22,
+                                respect: 42,
+                                kind: RelationKind::Rival,
+                                last_changed_day: cur_abs,
+                                note: format!("Succession rival over {bname}"),
+                            });
+                        }
+                        // Runner-up actively pursues the shop charter!
+                        if let Some(g) = pol.goals.get_mut(&rid) {
+                            g.kind = GoalKind::AcquireShopCharter;
+                            g.title = format!("Contest {hname} for {bname}'s charter");
+                            g.target_citizen = Some(eval.heir_id);
+                            g.target_building = Some(bid);
+                        }
+                    }
+                }
+            }
+        }
+
         pol
+    }
+
+    /// Weighted Kin-vs-Trusted-Apprentice succession scoring for any owned workplace!
+    /// A skilled, highly trusted apprentice/journeyman can override an unskilled or untrustworthy family heir.
+    pub fn evaluate_succession(&self, bid: usize, city: &City, society: &Society) -> Option<HeirEvaluation> {
+        let &owner_id = self.shop_owners.get(&bid)?;
+        let owner = society.citizens.get(owner_id)?;
+        let bkind = city.buildings.get(bid)?.kind;
+
+        let mut candidates: Vec<(usize, i32, String, bool)> = Vec::new(); // (cid, score, reason, is_kin)
+
+        // 1. Adult Kin (children & spouse)
+        let mut kin_ids: Vec<usize> = owner.children.clone();
+        if let Some(sp) = owner.spouse_id {
+            if !kin_ids.contains(&sp) {
+                kin_ids.push(sp);
+            }
+        }
+        for kid in kin_ids {
+            let kc = &society.citizens[kid];
+            if !kc.is_alive() || matches!(kc.profession, Profession::Child | Profession::Elder) {
+                continue;
+            }
+            let same_trade = kc.profession.preferred_building() == bkind;
+            let works_here = kc.workplace_id == Some(bid);
+            let edge = self.relations.get(&(owner_id, kid));
+            let tr = edge.map(|e| e.trust as f32).unwrap_or(55.0);
+            let aff = edge.map(|e| e.affinity as f32).unwrap_or(40.0);
+
+            let mut sc = 50.0
+                + if same_trade { 24.0 } else { 0.0 }
+                + if works_here { 18.0 } else { 0.0 }
+                + kc.craft_skill as f32 * 0.55
+                + kc.personality.honesty as f32 * 0.38
+                + tr * 0.25
+                + aff * 0.18;
+            let mut tags = Vec::new();
+            if owner.spouse_id == Some(kid) {
+                tags.push("Spouse");
+            } else {
+                tags.push("Family Heir");
+            }
+            if works_here {
+                tags.push("works in shop");
+            } else if same_trade {
+                tags.push("same trade");
+            }
+            if kc.craft_skill < 42 {
+                sc -= 24.0;
+                tags.push("unskilled");
+            }
+            if kc.personality.honesty < 38 || tr < 35.0 {
+                sc -= 26.0;
+                tags.push("low trust");
+            }
+            candidates.push((kid, sc.round() as i32, tags.join(", "), true));
+        }
+
+        // 2. Coworkers / Apprentices / Journeymen in the shop
+        for &wid_cid in &society.living_ids {
+            if wid_cid == owner_id || candidates.iter().any(|(id, _, _, _)| *id == wid_cid) {
+                continue;
+            }
+            let wc = &society.citizens[wid_cid];
+            if wc.workplace_id != Some(bid) {
+                continue;
+            }
+            let edge = self.relations.get(&(owner_id, wid_cid));
+            let tr = edge.map(|e| e.trust as f32).unwrap_or(52.0);
+            let resp = edge.map(|e| e.respect as f32).unwrap_or(50.0);
+            let aff = edge.map(|e| e.affinity as f32).unwrap_or(22.0);
+            let rank = self.citizen_rank(wid_cid);
+
+            let sc = 34.0
+                + wc.craft_skill as f32 * 0.85
+                + wc.personality.honesty as f32 * 0.42
+                + tr * 0.38
+                + resp * 0.28
+                + aff * 0.18
+                + if rank == GuildRank::Journeyman { 8.0 } else if rank == GuildRank::Master { 12.0 } else { 0.0 };
+            let reason = format!(
+                "Trusted {} (skill {}, trust {})",
+                rank.as_str(),
+                wc.craft_skill,
+                tr.round() as i32
+            );
+            candidates.push((wid_cid, sc.round() as i32, reason, false));
+        }
+
+        candidates.sort_by(|a, b| b.1.cmp(&a.1));
+        let (hid, hscore, hreason, his_kin) = candidates.first()?.clone();
+        let runner = candidates.get(1).cloned();
+        let apprentice_overrides_kin = !his_kin && candidates.iter().skip(1).any(|(_, _, _, is_k)| *is_k);
+        let contested = runner
+            .as_ref()
+            .map(|(_, rscore, _, _)| (hscore - *rscore) <= 18 || apprentice_overrides_kin)
+            .unwrap_or(false);
+
+        let final_reason = if apprentice_overrides_kin {
+            format!("{hreason} — overrides family heir")
+        } else {
+            hreason
+        };
+
+        Some(HeirEvaluation {
+            heir_id: hid,
+            heir_name: society.citizens[hid].full_name(),
+            heir_reason: final_reason,
+            heir_score: hscore,
+            runner_up_id: runner.as_ref().map(|r| r.0),
+            runner_up_name: runner.as_ref().map(|r| society.citizens[r.0].full_name()),
+            runner_up_reason: runner.as_ref().map(|r| r.2.clone()),
+            runner_up_score: runner.as_ref().map(|r| r.1),
+            contested,
+            apprentice_overrides_kin,
+        })
     }
 
     pub fn is_council_day(&self, day_of_year: u32) -> bool {
@@ -1433,6 +1665,20 @@ impl CityPolitics {
                 GoalKind::AcquireShopCharter => {
                     if let Some(bid) = goal.target_building {
                         let bname = city.buildings[bid].name.clone();
+                        if let Some(hist) = self.ownership_history.get_mut(&bid) {
+                            if let Some(last) = hist.last_mut() {
+                                if last.to_year.is_none() {
+                                    last.to_year = Some(year);
+                                }
+                            }
+                        }
+                        self.ownership_history.entry(bid).or_default().push(OwnershipRecord {
+                            owner_id: cid,
+                            owner_name: name.clone(),
+                            from_year: year,
+                            to_year: None,
+                            how_acquired: "Acquired Charter".into(),
+                        });
                         self.shop_owners.insert(bid, cid);
                         self.citizen_ranks.insert(cid, GuildRank::Master);
                         society.citizens[cid].coin = (society.citizens[cid].coin - 65).max(15);
@@ -2157,7 +2403,312 @@ impl CityPolitics {
             .collect();
         root.push_kv("favors", Json::arr(favors_arr));
 
+        // 5. Fog-of-War Discovered Buildings & Shops (with layered history & succession!)
+        let mut known_bldgs: Vec<&KnownBuildingIntel> = nb.buildings.values().collect();
+        known_bldgs.sort_by(|a, b| b.last_observed_day.cmp(&a.last_observed_day));
+        let bldgs_arr: Vec<Json> = known_bldgs
+            .into_iter()
+            .filter_map(|kb| {
+                let b = city.buildings.get(kb.building_id)?;
+                let age_days = cur_abs.saturating_sub(kb.last_observed_day);
+                let mut o = Json::obj();
+                o.push_kv("id", Json::Int(b.id as i64));
+                o.push_kv("name", Json::str(&b.name));
+                o.push_kv("kind", Json::str(b.kind.as_str()));
+                o.push_kv("district", Json::str(&b.district));
+                o.push_kv("era_built", Json::Int(b.era_built as i64));
+                o.push_kv("deep_unlocked", Json::Bool(kb.deep_unlocked));
+                o.push_kv("age_days", Json::Int(age_days as i64));
+                o.push_kv("freshness", Json::str(staleness_label(age_days)));
+                o.push_kv("observed_proprietor", kb.observed_proprietor.as_ref().map(|s| Json::str(s)).unwrap_or(Json::Null));
+                o.push_kv("proprietor_id", self.shop_owners.get(&b.id).map(|&id| Json::Int(id as i64)).unwrap_or(Json::Null));
+                o.push_kv("observed_heir", kb.observed_heir.as_ref().map(|s| Json::str(s)).unwrap_or(Json::Null));
+                o.push_kv("delta_note", kb.last_delta_note.as_ref().map(|s| Json::str(s)).unwrap_or(Json::Null));
+                o.push_kv("player_note", Json::str(&kb.player_note));
+
+                // Current visible staff or residents
+                let staff: Vec<Json> = society
+                    .living_ids
+                    .iter()
+                    .copied()
+                    .filter(|&cid| {
+                        if b.kind.is_workplace() {
+                            society.citizens[cid].workplace_id == Some(b.id)
+                        } else {
+                            society.citizens[cid].home_id == b.id
+                        }
+                    })
+                    .map(|cid| {
+                        let c = &society.citizens[cid];
+                        let mut so = Json::obj();
+                        so.push_kv("id", Json::Int(cid as i64));
+                        so.push_kv("name", Json::str(c.full_name()));
+                        so.push_kv("profession", Json::str(c.profession.as_str()));
+                        so.push_kv("rank", Json::str(self.citizen_rank(cid).as_str()));
+                        so.push_kv("is_proprietor", Json::Bool(self.shop_owners.get(&b.id) == Some(&cid)));
+                        so
+                    })
+                    .collect();
+                o.push_kv("staff", Json::arr(staff));
+
+                if kb.deep_unlocked {
+                    let hist: Vec<Json> = self
+                        .ownership_history
+                        .get(&b.id)
+                        .map(|h| {
+                            h.iter()
+                                .map(|rec| {
+                                    let mut ho = Json::obj();
+                                    ho.push_kv("owner_id", Json::Int(rec.owner_id as i64));
+                                    ho.push_kv("owner_name", Json::str(&rec.owner_name));
+                                    ho.push_kv("from_year", Json::Int(rec.from_year as i64));
+                                    ho.push_kv("to_year", rec.to_year.map(|y| Json::Int(y as i64)).unwrap_or(Json::Null));
+                                    ho.push_kv("how_acquired", Json::str(&rec.how_acquired));
+                                    ho
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    o.push_kv("ownership_history", Json::arr(hist));
+
+                    if let Some(ev) = self.evaluate_succession(b.id, city, society) {
+                        let mut se = Json::obj();
+                        se.push_kv("heir_id", Json::Int(ev.heir_id as i64));
+                        se.push_kv("heir_name", Json::str(&ev.heir_name));
+                        se.push_kv("heir_reason", Json::str(&ev.heir_reason));
+                        se.push_kv("heir_score", Json::Int(ev.heir_score as i64));
+                        se.push_kv("runner_up_id", ev.runner_up_id.map(|v| Json::Int(v as i64)).unwrap_or(Json::Null));
+                        se.push_kv("runner_up_name", ev.runner_up_name.as_ref().map(|s| Json::str(s)).unwrap_or(Json::Null));
+                        se.push_kv("runner_up_reason", ev.runner_up_reason.as_ref().map(|s| Json::str(s)).unwrap_or(Json::Null));
+                        se.push_kv("runner_up_score", ev.runner_up_score.map(|v| Json::Int(v as i64)).unwrap_or(Json::Null));
+                        se.push_kv("contested", Json::Bool(ev.contested));
+                        se.push_kv("apprentice_overrides_kin", Json::Bool(ev.apprentice_overrides_kin));
+                        o.push_kv("succession", se);
+                    } else {
+                        o.push_kv("succession", Json::Null);
+                    }
+                }
+                Some(o)
+            })
+            .collect();
+        root.push_kv("known_buildings", Json::arr(bldgs_arr));
+
         root
+    }
+
+    /// Record a player reading a storefront sign, stepping inside a building, or inspecting its charter/staff.
+    pub fn record_building_visit(
+        &mut self,
+        player_name: &str,
+        bid: usize,
+        unlock_deep: bool,
+        city: &City,
+        society: &Society,
+        cur_abs: u32,
+    ) -> Vec<String> {
+        let mut updates = Vec::new();
+        let Some(b) = city.buildings.get(bid) else {
+            return updates;
+        };
+        let bname = b.name.clone();
+        let cur_prop = self
+            .shop_owners
+            .get(&bid)
+            .map(|&cid| society.citizens[cid].full_name());
+        let cur_heir = self
+            .evaluate_succession(bid, city, society)
+            .map(|ev| format!("{} ({})", ev.heir_name, ev.heir_reason));
+
+        let nb = self.notebook_mut(player_name);
+        let mut newly_added = false;
+        let entry = nb.buildings.entry(bid).or_insert_with(|| {
+            newly_added = true;
+            KnownBuildingIntel {
+                building_id: bid,
+                first_visited_day: cur_abs,
+                last_observed_day: cur_abs,
+                deep_unlocked: unlock_deep,
+                observed_proprietor: cur_prop.clone(),
+                observed_heir: if unlock_deep { cur_heir.clone() } else { None },
+                last_delta_note: None,
+                player_note: String::new(),
+            }
+        });
+
+        let mut deltas = Vec::new();
+        if !newly_added {
+            if entry.observed_proprietor != cur_prop && cur_prop.is_some() {
+                deltas.push(format!(
+                    "Proprietor changed: {} → {}",
+                    entry.observed_proprietor.as_deref().unwrap_or("None"),
+                    cur_prop.as_deref().unwrap_or("None")
+                ));
+                entry.observed_proprietor = cur_prop;
+            }
+            if unlock_deep && !entry.deep_unlocked {
+                entry.deep_unlocked = true;
+                entry.observed_heir = cur_heir;
+                updates.push(format!("Unlocked lineage & succession rolls for {bname}"));
+            } else if entry.deep_unlocked && unlock_deep && entry.observed_heir != cur_heir && cur_heir.is_some() {
+                deltas.push(format!(
+                    "Heir Apparent shifted to {}",
+                    cur_heir.as_deref().unwrap_or("Unknown")
+                ));
+                entry.observed_heir = cur_heir;
+            }
+            entry.last_observed_day = cur_abs;
+            if !deltas.is_empty() {
+                let dmsg = deltas.join("; ");
+                entry.last_delta_note = Some(dmsg.clone());
+                updates.push(format!("Updated {bname}: {dmsg}"));
+            }
+        } else {
+            updates.push(format!("Logged {bname} in Buildings & Shops notebook"));
+        }
+
+        // Stepping inside the Grand Archive unlocks deep lineage rolls for all previously visited buildings!
+        if b.kind == BuildingKind::Archive {
+            let visited_ids: Vec<usize> = self
+                .notebooks
+                .get(player_name)
+                .map(|n| n.buildings.keys().copied().collect())
+                .unwrap_or_default();
+            let mut heir_map: HashMap<usize, Option<String>> = HashMap::new();
+            for vid in &visited_ids {
+                heir_map.insert(
+                    *vid,
+                    self.evaluate_succession(*vid, city, society)
+                        .map(|ev| format!("{} ({})", ev.heir_name, ev.heir_reason)),
+                );
+            }
+            let nb2 = self.notebook_mut(player_name);
+            let mut unlocked_cnt = 0;
+            for vid in visited_ids {
+                if let Some(kb) = nb2.buildings.get_mut(&vid) {
+                    if !kb.deep_unlocked {
+                        kb.deep_unlocked = true;
+                        kb.observed_heir = heir_map.remove(&vid).flatten();
+                        unlocked_cnt += 1;
+                    }
+                }
+            }
+            if unlocked_cnt > 0 {
+                updates.push(format!("Grand Archive rolls unlocked deep lineages for {unlocked_cnt} visited buildings"));
+            }
+        }
+
+        updates
+    }
+
+    pub fn set_building_note(&mut self, player_name: &str, bid: usize, note: String, cur_abs: u32) {
+        let cur_prop = self.shop_owners.get(&bid).map(|&id| format!("Citizen #{id}"));
+        let nb = self.notebook_mut(player_name);
+        let trimmed = note.chars().take(280).collect::<String>();
+        let entry = nb.buildings.entry(bid).or_insert_with(|| KnownBuildingIntel {
+            building_id: bid,
+            first_visited_day: cur_abs,
+            last_observed_day: cur_abs,
+            deep_unlocked: false,
+            observed_proprietor: cur_prop,
+            observed_heir: None,
+            last_delta_note: None,
+            player_note: String::new(),
+        });
+        entry.player_note = trimmed;
+    }
+
+    /// Rich layered Building Dossier JSON (public facade + stockroom immediately; lineage & succession when unlocked).
+    pub fn building_dossier_json(
+        &self,
+        player_name: &str,
+        bid: usize,
+        city: &City,
+        society: &Society,
+        economy: &CityEconomy,
+    ) -> Option<Json> {
+        let b = city.buildings.get(bid)?;
+        let mut o = economy.building_stock_json(city, bid)?;
+        o.push_kv("district", Json::str(&b.district));
+        o.push_kv("era_built", Json::Int(b.era_built as i64));
+        o.push_kv("rebuilt_era", b.rebuilt_era.map(|e| Json::Int(e as i64)).unwrap_or(Json::Null));
+
+        if let Some(&owner_cid) = self.shop_owners.get(&bid) {
+            o.push_kv("proprietor_id", Json::Int(owner_cid as i64));
+            o.push_kv("proprietor", Json::str(society.citizens[owner_cid].full_name()));
+            o.push_kv("proprietor_rank", Json::str(self.citizen_rank(owner_cid).as_str()));
+        } else {
+            o.push_kv("proprietor_id", Json::Null);
+            o.push_kv("proprietor", Json::Null);
+        }
+
+        // Public staff or household residents
+        let staff: Vec<Json> = society
+            .living_ids
+            .iter()
+            .copied()
+            .filter(|&cid| {
+                if b.kind.is_workplace() {
+                    society.citizens[cid].workplace_id == Some(bid)
+                } else {
+                    society.citizens[cid].home_id == bid
+                }
+            })
+            .map(|cid| {
+                let c = &society.citizens[cid];
+                let mut so = Json::obj();
+                so.push_kv("id", Json::Int(cid as i64));
+                so.push_kv("name", Json::str(c.full_name()));
+                so.push_kv("profession", Json::str(c.profession.as_str()));
+                so.push_kv("rank", Json::str(self.citizen_rank(cid).as_str()));
+                so.push_kv("is_proprietor", Json::Bool(self.shop_owners.get(&bid) == Some(&cid)));
+                so
+            })
+            .collect();
+        o.push_kv("staff", Json::arr(staff));
+
+        let kb = self.notebooks.get(player_name).and_then(|nb| nb.buildings.get(&bid));
+        let deep_unlocked = kb.map(|k| k.deep_unlocked).unwrap_or(false);
+        o.push_kv("deep_unlocked", Json::Bool(deep_unlocked));
+        o.push_kv("player_note", Json::str(kb.map(|k| k.player_note.as_str()).unwrap_or("")));
+
+        if deep_unlocked {
+            let hist: Vec<Json> = self
+                .ownership_history
+                .get(&bid)
+                .map(|h| {
+                    h.iter()
+                        .map(|rec| {
+                            let mut ho = Json::obj();
+                            ho.push_kv("owner_id", Json::Int(rec.owner_id as i64));
+                            ho.push_kv("owner_name", Json::str(&rec.owner_name));
+                            ho.push_kv("from_year", Json::Int(rec.from_year as i64));
+                            ho.push_kv("to_year", rec.to_year.map(|y| Json::Int(y as i64)).unwrap_or(Json::Null));
+                            ho.push_kv("how_acquired", Json::str(&rec.how_acquired));
+                            ho
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            o.push_kv("ownership_history", Json::arr(hist));
+
+            if let Some(ev) = self.evaluate_succession(bid, city, society) {
+                let mut se = Json::obj();
+                se.push_kv("heir_id", Json::Int(ev.heir_id as i64));
+                se.push_kv("heir_name", Json::str(&ev.heir_name));
+                se.push_kv("heir_reason", Json::str(&ev.heir_reason));
+                se.push_kv("heir_score", Json::Int(ev.heir_score as i64));
+                se.push_kv("runner_up_id", ev.runner_up_id.map(|v| Json::Int(v as i64)).unwrap_or(Json::Null));
+                se.push_kv("runner_up_name", ev.runner_up_name.as_ref().map(|s| Json::str(s)).unwrap_or(Json::Null));
+                se.push_kv("runner_up_reason", ev.runner_up_reason.as_ref().map(|s| Json::str(s)).unwrap_or(Json::Null));
+                se.push_kv("runner_up_score", ev.runner_up_score.map(|v| Json::Int(v as i64)).unwrap_or(Json::Null));
+                se.push_kv("contested", Json::Bool(ev.contested));
+                se.push_kv("apprentice_overrides_kin", Json::Bool(ev.apprentice_overrides_kin));
+                o.push_kv("succession", se);
+            } else {
+                o.push_kv("succession", Json::Null);
+            }
+        }
+        Some(o)
     }
 
     // ========================================================================
@@ -2165,7 +2716,7 @@ impl CityPolitics {
     // ========================================================================
 
     pub fn write_binary(&self, w: &mut BinWriter) {
-        w.write_u32(0x504F_4C31); // Magic "POL1"
+        w.write_u32(0x504F_4C32); // Magic "POL2"
         w.write_i32(self.civic_treasury);
         w.write_u8(self.pending_edict as u8);
         w.write_u32(self.last_council_abs_day);
@@ -2303,6 +2854,33 @@ impl CityPolitics {
                 w.write_u32(f.created_day);
                 w.write_bool(f.completed);
             }
+
+            // POL2: Fog-of-War discovered buildings & custom building notes
+            w.write_u32(nb.buildings.len() as u32);
+            for kb in nb.buildings.values() {
+                w.write_u32(kb.building_id as u32);
+                w.write_u32(kb.first_visited_day);
+                w.write_u32(kb.last_observed_day);
+                w.write_bool(kb.deep_unlocked);
+                w.write_str(kb.observed_proprietor.as_deref().unwrap_or(""));
+                w.write_str(kb.observed_heir.as_deref().unwrap_or(""));
+                w.write_str(kb.last_delta_note.as_deref().unwrap_or(""));
+                w.write_str(&kb.player_note);
+            }
+        }
+
+        // POL2: Multi-generation building ownership history
+        w.write_u32(self.ownership_history.len() as u32);
+        for (&bid, hist) in &self.ownership_history {
+            w.write_u32(bid as u32);
+            w.write_u32(hist.len() as u32);
+            for rec in hist {
+                w.write_u32(rec.owner_id as u32);
+                w.write_str(&rec.owner_name);
+                w.write_u32(rec.from_year);
+                w.write_i32(rec.to_year.map(|y| y as i32).unwrap_or(-1));
+                w.write_str(&rec.how_acquired);
+            }
         }
     }
 
@@ -2311,9 +2889,10 @@ impl CityPolitics {
             Ok(m) => m,
             Err(_) => return Ok(()), // Backward-compatible with pre-POL1 snapshots!
         };
-        if magic != 0x504F_4C31 {
+        if magic != 0x504F_4C31 && magic != 0x504F_4C32 {
             return Ok(());
         }
+        let is_v2 = magic == 0x504F_4C32;
         self.civic_treasury = r.read_i32()?;
         self.pending_edict = EdictKind::from_u8(r.read_u8()?);
         self.last_council_abs_day = r.read_u32()?;
@@ -2521,7 +3100,56 @@ impl CityPolitics {
                 });
             }
 
+            if is_v2 {
+                let n_kb = r.read_u32()? as usize;
+                for _ in 0..n_kb {
+                    let bid = r.read_u32()? as usize;
+                    let fv = r.read_u32()?;
+                    let lo = r.read_u32()?;
+                    let du = r.read_bool()?;
+                    let op = r.read_str()?;
+                    let oh = r.read_str()?;
+                    let dn = r.read_str()?;
+                    let pn = r.read_str()?;
+                    nb.buildings.insert(bid, KnownBuildingIntel {
+                        building_id: bid,
+                        first_visited_day: fv,
+                        last_observed_day: lo,
+                        deep_unlocked: du,
+                        observed_proprietor: if op.is_empty() { None } else { Some(op) },
+                        observed_heir: if oh.is_empty() { None } else { Some(oh) },
+                        last_delta_note: if dn.is_empty() { None } else { Some(dn) },
+                        player_note: pn,
+                    });
+                }
+            }
+
             self.notebooks.insert(pname, nb);
+        }
+
+        if is_v2 {
+            let n_oh = r.read_u32()? as usize;
+            self.ownership_history.clear();
+            for _ in 0..n_oh {
+                let bid = r.read_u32()? as usize;
+                let n_rec = r.read_u32()? as usize;
+                let mut hist = Vec::with_capacity(n_rec);
+                for _ in 0..n_rec {
+                    let oid = r.read_u32()? as usize;
+                    let oname = r.read_str()?;
+                    let fy = r.read_u32()?;
+                    let ty = r.read_i32()?;
+                    let how = r.read_str()?;
+                    hist.push(OwnershipRecord {
+                        owner_id: oid,
+                        owner_name: oname,
+                        from_year: fy,
+                        to_year: if ty >= 0 { Some(ty as u32) } else { None },
+                        how_acquired: how,
+                    });
+                }
+                self.ownership_history.insert(bid, hist);
+            }
         }
         Ok(())
     }
@@ -2601,5 +3229,52 @@ mod tests {
             fresh_pol.notebooks.get("Tester").and_then(|nb| nb.citizens.get(&cid)).map(|k| k.player_note.as_str()),
             Some("Watch this merchant closely.")
         );
+    }
+
+    #[test]
+    fn building_lineages_coworker_ties_and_weighted_succession_work() {
+        let p = Planet::generate(9999, 3);
+        let r = RegionHistory::generate(&p, 0);
+        let c = City::generate(&r, r.flagship_settlement_id);
+        let s = Society::generate(&p, &r, &c);
+        let mut live = LiveWorld::new(&c, &s);
+
+        // Multi-generation ownership history populated from Stage 4
+        let multi_gen_shops = live
+            .politics
+            .ownership_history
+            .values()
+            .filter(|h| h.len() >= 2)
+            .count();
+        assert!(multi_gen_shops >= 3, "Expected multi-generation shop histories, got {multi_gen_shops}");
+
+        // Automatic Coworker edges exist between staff sharing a workplace
+        let coworker_edges = live
+            .politics
+            .relations
+            .values()
+            .filter(|e| e.kind == RelationKind::Coworker)
+            .count();
+        assert!(coworker_edges >= 10, "Expected automatic Coworker edges, got {coworker_edges}");
+
+        // Layered Fog-of-War Building Inspection: public visit vs. deep charter unlock
+        let shop_id = *live.politics.shop_owners.keys().next().unwrap();
+        let cur_abs = abs_day(live.year, 14);
+        live.politics.record_building_visit("Wayfarer", shop_id, false, &c, &s, cur_abs);
+        let pub_json = live
+            .politics
+            .building_dossier_json("Wayfarer", shop_id, &c, &s, &live.economy)
+            .unwrap();
+        assert_eq!(pub_json.get("deep_unlocked").and_then(|v| v.as_bool()), Some(false));
+        assert!(pub_json.get("ownership_history").is_none());
+
+        // Inspecting interior charter unlocks multi-generation past proprietors & succession
+        live.politics.record_building_visit("Wayfarer", shop_id, true, &c, &s, cur_abs);
+        let deep_json = live
+            .politics
+            .building_dossier_json("Wayfarer", shop_id, &c, &s, &live.economy)
+            .unwrap();
+        assert_eq!(deep_json.get("deep_unlocked").and_then(|v| v.as_bool()), Some(true));
+        assert!(deep_json.get("ownership_history").is_some());
     }
 }

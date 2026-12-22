@@ -254,16 +254,57 @@ fn handle_api(stream: &mut TcpStream, req: &HttpRequest, state: &AppState) -> st
                 .get("id")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(0);
-            let w = state.world.read().unwrap();
-            if let (Some(city), Some(soc), Some(live)) = (w.city.as_ref(), w.society.as_ref(), w.live.as_ref()) {
-                if let Some(mut j) = live.economy.building_stock_json(city, bid) {
-                    if let Some(&owner_cid) = live.politics.shop_owners.get(&bid) {
-                        j.push_kv("proprietor", Json::str(soc.citizens[owner_cid].full_name()));
-                    }
+            let player_name = req
+                .query
+                .get("player")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Wayfarer")
+                .to_string();
+            let unlock_deep = req
+                .query
+                .get("inspect")
+                .map(|s| s == "1" || s == "true")
+                .unwrap_or(false);
+            let mut w = state.world.write().unwrap();
+            let World { city, society, live, .. } = &mut *w;
+            if let (Some(c), Some(soc), Some(lv)) = (city.as_ref(), society.as_ref(), live.as_mut()) {
+                let cur_abs = sim::politics::abs_day(lv.year, lv.day_of_year);
+                let updates = lv
+                    .politics
+                    .record_building_visit(&player_name, bid, unlock_deep, c, soc, cur_abs);
+                if let Some(mut j) = lv
+                    .politics
+                    .building_dossier_json(&player_name, bid, c, soc, &lv.economy)
+                {
+                    j.push_kv(
+                        "notebook_updates",
+                        Json::arr(updates.into_iter().map(Json::str).collect()),
+                    );
                     return write_json(stream, "200 OK", &j.encode());
                 }
             }
             write_json(stream, "404 Not Found", "{\"error\":\"Building not found\"}")
+        }
+        ("POST", "/api/notebook/building_note") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let parsed = Json::parse(&body_str).unwrap_or_else(|_| Json::obj());
+            let player_name = parsed
+                .get("player")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Wayfarer")
+                .to_string();
+            let bid = parsed.get("building_id").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let note = parsed.get("note").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let mut w = state.world.write().unwrap();
+            if let Some(ref mut live) = w.live {
+                let cur_abs = sim::politics::abs_day(live.year, live.day_of_year);
+                live.politics.set_building_note(&player_name, bid, note, cur_abs);
+                return write_json(stream, "200 OK", "{\"ok\":true}");
+            }
+            write_json(stream, "404 Not Found", "{\"error\":\"Live world not active\"}")
         }
         ("GET", "/api/notebook") => {
             let player_name = req

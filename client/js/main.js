@@ -69,6 +69,18 @@ const archiveUI = new ArchiveUI(document.getElementById('archive-modal'), {
     });
     if (r.ok) showToast('Saved note to Wayfarer\'s Notebook.');
   },
+  onSaveBuildingNote: async (buildingId, note) => {
+    const r = await fetch('/api/notebook/building_note', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        player: playerNameInput.value.trim() || 'Wayfarer',
+        building_id: buildingId,
+        note,
+      }),
+    });
+    if (r.ok) showToast('Saved building note to Wayfarer\'s Notebook.');
+  },
   onLobbyCouncil: (edict, support) => {
     wsSend({ type: 'lobby_council', edict, support });
   },
@@ -217,11 +229,15 @@ async function openCityView(prefetchedCity = null, prefetchedSociety = null) {
         app.insideBuildingId = bId;
         app.insideBuildingStock = null;
         if (bId !== null) {
-          fetch(`/api/building?id=${bId}`)
+          const pname = encodeURIComponent(playerNameInput.value.trim() || 'Wayfarer');
+          fetch(`/api/building?id=${bId}&player=${pname}`)
             .then((r) => (r.ok ? r.json() : null))
             .then((st) => {
               if (app.insideBuildingId === bId) {
                 app.insideBuildingStock = st;
+                if (st && st.notebook_updates && st.notebook_updates.length > 0) {
+                  showToast(st.notebook_updates[0]);
+                }
                 renderCityHud();
               }
             })
@@ -343,13 +359,28 @@ function renderCityHud() {
       : '<div class="meta">Empty satchel — buy bread or stew from bakers & tavernkeepers.</div>'}
 
     ${app.insideBuildingStock ? `
-      <h3>${app.insideBuildingStock.kind === 'Residence' ? 'Home Pantry' : 'Shop Stockroom'}: ${app.insideBuildingStock.name}</h3>
+      <h3>${app.insideBuildingStock.kind === 'Residence' ? 'Home Pantry' : 'Shop Charter & Stock'}: ${app.insideBuildingStock.name}</h3>
       <div class="card">
+        <div class="stat-row"><span>Founded</span><strong>Era ${app.insideBuildingStock.era_built || 1} (${app.insideBuildingStock.district || ''})</strong></div>
         ${app.insideBuildingStock.proprietor ? `<div class="stat-row"><span>Master Proprietor</span><strong>${app.insideBuildingStock.proprietor}</strong></div>` : ''}
+        ${app.insideBuildingStock.staff && app.insideBuildingStock.staff.length > 0
+          ? `<div class="meta" style="margin:3px 0 5px 0;">${app.insideBuildingStock.kind === 'Residence' ? 'Residents' : 'Staff'}: ${app.insideBuildingStock.staff.map((s) => `${s.name} (${s.rank})`).join(', ')}</div>`
+          : ''}
+        ${app.insideBuildingStock.deep_unlocked && app.insideBuildingStock.succession ? `
+          <div class="delta-banner" style="margin:5px 0;">
+            <strong>Heir Apparent:</strong> ${app.insideBuildingStock.succession.heir_name}
+            <div style="font-size:10px;opacity:0.9;">${app.insideBuildingStock.succession.heir_reason}${app.insideBuildingStock.succession.contested ? ' • ⚠ Contested!' : ''}</div>
+          </div>
+        ` : ''}
         <div class="stat-row"><span>Treasury</span><strong>${app.insideBuildingStock.coin}s</strong></div>
         ${(app.insideBuildingStock.items || []).length > 0
           ? app.insideBuildingStock.items.map((i) => `<div class="stat-row"><span>${i.name}</span><strong>×${i.qty}</strong></div>`).join('')
           : '<div class="meta">Empty stock / pantry</div>'}
+        <div style="margin-top:6px;display:flex;gap:5px;">
+          ${!app.insideBuildingStock.deep_unlocked
+            ? `<button id="btn-inspect-charter" class="btn-primary" style="flex:1;font-size:11px;">Inspect Charter &amp; Lineage</button>`
+            : `<button id="btn-open-bldg-nb" class="btn-secondary" style="flex:1;font-size:11px;">View Lineage in Notebook [J]</button>`}
+        </div>
       </div>
     ` : ''}
 
@@ -374,6 +405,26 @@ function renderCityHud() {
   leftPanel.querySelectorAll('[data-eat]').forEach((b) => {
     b.addEventListener('click', () => wsSend({ type: 'eat', good_id: b.dataset.eat }));
   });
+  const inspBtn = leftPanel.querySelector('#btn-inspect-charter');
+  if (inspBtn && app.insideBuildingStock) {
+    inspBtn.addEventListener('click', async () => {
+      const bId = app.insideBuildingStock.id;
+      const pname = encodeURIComponent(playerNameInput.value.trim() || 'Wayfarer');
+      const r = await fetch(`/api/building?id=${bId}&player=${pname}&inspect=1`);
+      if (r.ok) {
+        const st = await r.json();
+        app.insideBuildingStock = st;
+        showToast(`Inspected ${st.name}'s Charter & past proprietors!`);
+        renderCityHud();
+      }
+    });
+  }
+  const openBldgNb = leftPanel.querySelector('#btn-open-bldg-nb');
+  if (openBldgNb && app.insideBuildingStock) {
+    openBldgNb.addEventListener('click', () => {
+      archiveUI.openBuilding(app.insideBuildingStock.id);
+    });
+  }
   leftPanel.querySelectorAll('[data-tp]').forEach((b) => {
     b.addEventListener('click', () => {
       const parts = b.dataset.tp.split(',');

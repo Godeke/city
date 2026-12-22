@@ -4,7 +4,7 @@ export class ArchiveUI {
     this.hooks = hooks || {};
     this.isOpen = false;
     this.tab = 'notebook'; // 'notebook' | 'journal' | 'books' | 'genealogy' | 'census' | 'economy'
-    this.notebookSub = 'web'; // 'web' | 'civic' | 'favors'
+    this.notebookSub = 'web'; // 'web' | 'buildings' | 'civic' | 'favors'
     this.books = [];
     this.society = null;
     this.journalFacts = [];
@@ -13,6 +13,7 @@ export class ArchiveUI {
     this.economy = null;
     this.notebook = null;
     this.selectedWebNodeId = null;
+    this.selectedBuildingId = null;
     this._nodePositions = [];
   }
 
@@ -40,8 +41,25 @@ export class ArchiveUI {
       ) {
         this.selectedWebNodeId = this.notebook.known_citizens[0].id;
       }
+      if (
+        this.selectedBuildingId === null &&
+        this.notebook.known_buildings &&
+        this.notebook.known_buildings.length > 0
+      ) {
+        this.selectedBuildingId = this.notebook.known_buildings[0].id;
+      }
       if (this.isOpen && this.tab === 'notebook') this.render();
     }
+  }
+
+  openBuilding(buildingId) {
+    this.selectedBuildingId = buildingId;
+    this.tab = 'notebook';
+    this.notebookSub = 'buildings';
+    this.isOpen = true;
+    this.el.classList.add('open');
+    this.refreshNotebook();
+    this.render();
   }
 
   setData({ books, society }) {
@@ -284,14 +302,16 @@ export class ArchiveUI {
     }
 
     const activeFavors = (nb.favors || []).filter((f) => !f.completed).length;
+    const knownBldgsCnt = (nb.known_buildings || []).length;
     const councilDays = nb.days_until_council;
     const councilTag = councilDays === 0 ? 'TODAY at 10:30!' : `in ${councilDays}d`;
 
     body.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap;">
         <div class="topic-row" style="margin:0;">
-          <button class="btn-secondary ${this.notebookSub === 'web' ? 'active' : ''}" data-nbsub="web">Social Web & Notes (${nb.known_citizens.length})</button>
-          <button class="btn-secondary ${this.notebookSub === 'civic' ? 'active' : ''}" data-nbsub="civic">Civic Charter & Council ${nb.civic_charter_unlocked ? '' : '🔒'}</button>
+          <button class="btn-secondary ${this.notebookSub === 'web' ? 'active' : ''}" data-nbsub="web">Social Web (${nb.known_citizens.length})</button>
+          <button class="btn-secondary ${this.notebookSub === 'buildings' ? 'active' : ''}" data-nbsub="buildings">Buildings &amp; Shops (${knownBldgsCnt})</button>
+          <button class="btn-secondary ${this.notebookSub === 'civic' ? 'active' : ''}" data-nbsub="civic">Civic Charter ${nb.civic_charter_unlocked ? '' : '🔒'}</button>
           <button class="btn-secondary ${this.notebookSub === 'favors' ? 'active' : ''}" data-nbsub="favors">Favors (${activeFavors})</button>
         </div>
         <div style="display:flex;align-items:center;gap:8px;">
@@ -313,6 +333,8 @@ export class ArchiveUI {
     const content = body.querySelector('#nb-content');
     if (this.notebookSub === 'web') {
       this.renderSocialWeb(content, nb);
+    } else if (this.notebookSub === 'buildings') {
+      this.renderKnownBuildings(content, nb);
     } else if (this.notebookSub === 'civic') {
       this.renderCivicCharter(content, nb);
     } else {
@@ -355,10 +377,11 @@ export class ArchiveUI {
           <div class="web-legend">
             <span><strong style="color:#f0c975;">●</strong> Kin/Spouse</span>
             <span><strong style="color:#7ee09a;">●</strong> Friend</span>
+            <span><strong style="color:#64b5b0;">●</strong> Coworker</span>
             <span><strong style="color:#f088b8;">●</strong> Suitor</span>
             <span><strong style="color:#74c7ec;">●</strong> Mentor/Patron</span>
             <span><strong style="color:#ef767a;">●</strong> Rival</span>
-            <span><em>Dashed/faded = Stale intel</em></span>
+            <span><em>Dashed = Stale</em></span>
           </div>
         </div>
         <div class="dossier-pane">
@@ -487,6 +510,8 @@ export class ArchiveUI {
           return '#f0c975';
         case 'Friend':
           return '#7ee09a';
+        case 'Coworker':
+          return '#64b5b0';
         case 'Suitor':
           return '#f088b8';
         case 'Mentor':
@@ -560,6 +585,153 @@ export class ArchiveUI {
         }
       }
     };
+  }
+
+  renderKnownBuildings(container, nb) {
+    const bldgs = nb.known_buildings || [];
+    if (bldgs.length === 0) {
+      container.innerHTML = `
+        <div class="card">
+          <div class="card-title">No Buildings Logged Yet</div>
+          <p class="meta" style="color:var(--text);line-height:1.5;">
+            Step inside any shop, tavern, guild hall, or home — or ask a worker about their <strong>Work</strong> —
+            to record its Master Proprietor, staff, past-owner lineage, and Heir Apparent here.
+          </p>
+        </div>
+      `;
+      return;
+    }
+
+    const sel = bldgs.find((b) => b.id === this.selectedBuildingId) || bldgs[0];
+    this.selectedBuildingId = sel.id;
+
+    const freshnessBadge = (item) => {
+      const f = item.freshness || 'fresh';
+      const label = f === 'fresh' ? `Fresh (${item.age_days}d)` : f === 'aging' ? `Aging (${item.age_days}d)` : `Stale (${item.age_days}d)`;
+      return `<span class="badge ${f}">${label}</span>`;
+    };
+
+    container.innerHTML = `
+      <div class="book-layout">
+        <div class="book-list" style="overflow-y:auto;">
+          ${bldgs
+            .map(
+              (b) => `
+              <div class="card clickable ${b.id === sel.id ? 'selected' : ''} ${b.freshness === 'stale' ? 'stale-card' : ''}" data-pick-bldg="${b.id}">
+                <div class="card-header">
+                  <span class="card-title">${b.name}</span>
+                  ${b.deep_unlocked ? '<span class="badge fresh">Charter</span>' : '<span class="badge edict-off">Public</span>'}
+                </div>
+                <div class="meta">
+                  ${b.kind} • Era ${b.era_built}
+                  ${b.observed_proprietor ? `<br/>Master: <strong>${b.observed_proprietor}</strong>` : ''}
+                  ${b.succession && b.succession.contested ? '<br/><span style="color:var(--gold-bright);">⚠ Contested Succession</span>' : ''}
+                </div>
+              </div>
+            `
+            )
+            .join('')}
+        </div>
+
+        <div class="dossier-pane">
+          <div class="card ${sel.freshness === 'stale' ? 'stale-card' : ''}">
+            <div class="card-header">
+              <span class="card-title" style="font-size:16px;">${sel.name}</span>
+              ${freshnessBadge(sel)}
+            </div>
+            <div class="meta">${sel.kind} • ${sel.district} • Built Era ${sel.era_built}</div>
+            ${sel.observed_proprietor
+              ? `<div class="meta" style="color:var(--text);margin-top:4px;">Current Master Proprietor: <strong>${sel.observed_proprietor}</strong></div>`
+              : ''}
+            ${sel.delta_note ? `<div class="delta-banner">Changed since last note: ${sel.delta_note}</div>` : ''}
+          </div>
+
+          <h3>${sel.kind === 'Residence' ? 'Household Residents' : 'Current Staff & Coworkers'} (${(sel.staff || []).length})</h3>
+          <div class="chip-row" style="margin-bottom:8px;">
+            ${(sel.staff || []).length === 0
+              ? '<span class="meta">None currently assigned</span>'
+              : sel.staff
+                  .map(
+                    (s) =>
+                      `<button class="btn-secondary chip" data-open-cit="${s.id}">${s.name} • ${s.rank}${s.is_proprietor ? ' ★' : ''}</button>`
+                  )
+                  .join('')}
+          </div>
+
+          ${sel.deep_unlocked ? `
+            <h3>Business Succession &amp; Heir Apparent</h3>
+            ${sel.succession ? `
+              <div class="card">
+                <div class="card-header">
+                  <span class="card-title">Heir Apparent: ${sel.succession.heir_name}</span>
+                  <span class="badge ${sel.succession.contested ? 'aging' : 'fresh'}">${sel.succession.contested ? 'Contested' : 'Clear Heir'} (Score ${sel.succession.heir_score})</span>
+                </div>
+                <div class="meta" style="color:var(--text);">${sel.succession.heir_reason}</div>
+                ${sel.succession.runner_up_name ? `
+                  <div class="meta" style="margin-top:4px;">
+                    Runner-Up: <strong>${sel.succession.runner_up_name}</strong> (${sel.succession.runner_up_reason}, Score ${sel.succession.runner_up_score})
+                  </div>
+                ` : ''}
+                <div style="margin-top:6px;display:flex;gap:6px;">
+                  <button class="btn-secondary chip" data-open-cit="${sel.succession.heir_id}">Inspect Heir Bio</button>
+                  ${sel.succession.runner_up_id !== null ? `<button class="btn-secondary chip" data-open-cit="${sel.succession.runner_up_id}">Inspect Runner-Up</button>` : ''}
+                </div>
+              </div>
+            ` : '<div class="meta">No active heir designation for this building.</div>'}
+
+            <h3>Multi-Generation Proprietorship History</h3>
+            ${(sel.ownership_history || []).length === 0
+              ? '<div class="meta">No historical proprietors recorded.</div>'
+              : sel.ownership_history
+                  .slice()
+                  .reverse()
+                  .map(
+                    (h) => `
+                    <div class="stat-row">
+                      <span>
+                        <button class="btn-secondary chip" data-open-cit="${h.owner_id}">${h.owner_name}</button>
+                        <small style="color:var(--muted);"> (${h.how_acquired})</small>
+                      </span>
+                      <strong>Y${h.from_year}–${h.to_year ?? 'Present'}</strong>
+                    </div>
+                  `
+                  )
+                  .join('')}
+          ` : `
+            <div class="card">
+              <div class="card-title">Deep Charter &amp; Succession Locked 🔒</div>
+              <div class="meta" style="color:var(--text);">
+                You know the public storefront details. To uncover past proprietors and who stands next in line to inherit,
+                step inside and click <strong>Inspect Charter &amp; Lineage</strong>, ask a worker here about <strong>Work</strong>, or consult the <strong>Grand Archive</strong>.
+              </div>
+            </div>
+          `}
+
+          <h3>Wayfarer's Building Notes</h3>
+          <textarea id="nb-bldg-note" class="note-textarea" placeholder="Record rumors, succession schemes, or trade prices for ${sel.name}...">${(sel.player_note || '').replace(/</g, '&lt;')}</textarea>
+          <div style="margin-top:5px;">
+            <button id="nb-save-bldg-note" class="btn-primary">Save Building Note</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    container.querySelectorAll('[data-pick-bldg]').forEach((c) => {
+      c.addEventListener('click', () => {
+        this.selectedBuildingId = Number(c.dataset.pickBldg);
+        this.render();
+      });
+    });
+    container.querySelectorAll('[data-open-cit]').forEach((b) => {
+      b.addEventListener('click', () => this.openCitizen(Number(b.dataset.openCit)));
+    });
+    container.querySelector('#nb-save-bldg-note').addEventListener('click', async () => {
+      const txt = container.querySelector('#nb-bldg-note').value;
+      if (this.hooks.onSaveBuildingNote) {
+        await this.hooks.onSaveBuildingNote(sel.id, txt);
+        await this.refreshNotebook();
+      }
+    });
   }
 
   renderCivicCharter(container, nb) {

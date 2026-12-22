@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::sim::stage1_planet::Planet;
 use crate::sim::stage2_region::RegionHistory;
 use crate::sim::stage3_city::{BuildingKind, City};
@@ -218,6 +220,15 @@ pub struct ArchiveBook {
 }
 
 #[derive(Clone, Debug)]
+pub struct OwnershipRecord {
+    pub owner_id: usize,
+    pub owner_name: String,
+    pub from_year: u32,
+    pub to_year: Option<u32>,
+    pub how_acquired: String, // "Chartered Founder" | "Inherited (Kin)" | "Trusted Apprentice" | "Trusted Apprentice (Overrode Kin)" | "Guild Charter"
+}
+
+#[derive(Clone, Debug)]
 pub struct Society {
     pub current_year: u32,
     pub generations_simulated: u8,
@@ -225,6 +236,7 @@ pub struct Society {
     pub living_ids: Vec<usize>,
     pub books: Vec<ArchiveBook>,
     pub next_fact_id: u32,
+    pub building_history: HashMap<usize, Vec<OwnershipRecord>>,
 }
 
 impl Society {
@@ -395,9 +407,31 @@ impl Society {
             citizens.push(cit_b);
         }
 
-        // 2. Simulate 128 years of births, education, careers, marriages, rivalries, migration, and mortality!
+        // Track multi-generation proprietorship history for every workplace building!
+        let mut building_history: HashMap<usize, Vec<OwnershipRecord>> = HashMap::new();
+        let mut current_owner: HashMap<usize, usize> = HashMap::new();
+        for &(wid, _, _) in &workplaces {
+            if let Some(founder) = citizens
+                .iter()
+                .filter(|c| c.is_alive() && c.workplace_id == Some(wid))
+                .max_by_key(|c| c.craft_skill as i32 + c.lore_skill as i32 / 2)
+                .map(|c| c.id)
+            {
+                current_owner.insert(wid, founder);
+                building_history.entry(wid).or_default().push(OwnershipRecord {
+                    owner_id: founder,
+                    owner_name: citizens[founder].full_name(),
+                    from_year: start_year,
+                    to_year: None,
+                    how_acquired: "Chartered Founder".into(),
+                });
+            }
+        }
+
+        // 2. Simulate 128 years of births, education, careers, marriages, rivalries, succession, and mortality!
         for year in start_year..=end_year {
             let living_count = citizens.iter().filter(|c| c.is_alive()).count();
+            let mut succession_queue: Vec<(usize, usize)> = Vec::new(); // (building_id, outgoing_owner_id)
 
             // A) Mortality (natural aging + rare illness/accident)
             for i in 0..citizens.len() {
@@ -424,6 +458,11 @@ impl Society {
                     };
                     citizens[i].death_year = Some(year);
                     citizens[i].cause_of_death = Some(cause.to_string());
+                    if let Some(wid) = citizens[i].workplace_id {
+                        if current_owner.get(&wid) == Some(&i) {
+                            succession_queue.push((wid, i));
+                        }
+                    }
                     citizens[i].biography.push(LifeEvent {
                         year,
                         text: format!("Passed away at age {age} from {cause}."),
@@ -493,7 +532,16 @@ impl Society {
                         *rng.choose(&adult_profs).unwrap()
                     };
                     citizens[i].profession = prof;
-                    citizens[i].workplace_id = pick_workplace(prof, &citizens, &mut rng);
+                    // Children following a parent's trade often apprentice right inside their family's workshop!
+                    let family_shop = citizens[i]
+                        .parents
+                        .and_then(|(p1, p2)| citizens[p1].workplace_id.or(citizens[p2].workplace_id))
+                        .filter(|&wid| city.buildings[wid].kind == prof.preferred_building());
+                    citizens[i].workplace_id = if let Some(fw) = family_shop.filter(|_| rng.chance(0.58)) {
+                        Some(fw)
+                    } else {
+                        pick_workplace(prof, &citizens, &mut rng)
+                    };
                     citizens[i].cloak_color = cloak_color_for_prof(prof, &mut rng);
                     let wname = citizens[i]
                         .workplace_id
@@ -505,12 +553,161 @@ impl Society {
                     });
                 } else if age == 64 && citizens[i].profession != Profession::Elder {
                     let old_prof = citizens[i].profession.as_str();
+                    if let Some(wid) = citizens[i].workplace_id {
+                        if current_owner.get(&wid) == Some(&i) {
+                            succession_queue.push((wid, i));
+                        }
+                    }
                     citizens[i].profession = Profession::Elder;
                     citizens[i].workplace_id = None; // Retirees no longer crowd their former workplace!
                     citizens[i].biography.push(LifeEvent {
                         year,
                         text: format!("Retired after decades as {} {old_prof}.", indef_article(old_prof)),
                     });
+                }
+            }
+
+            // B2) Resolve Business Successions (Weighted Kin vs. Trusted Apprentice override!)
+            // Also fill any workplace whose owner seat is still vacant
+            for &(wid, _, _) in &workplaces {
+                if !current_owner.contains_key(&wid) {
+                    if let Some(first_w) = citizens
+                        .iter()
+                        .filter(|c| c.is_alive() && c.workplace_id == Some(wid))
+                        .max_by_key(|c| c.craft_skill as i32 + c.lore_skill as i32 / 2)
+                        .map(|c| c.id)
+                    {
+                        current_owner.insert(wid, first_w);
+                        building_history.entry(wid).or_default().push(OwnershipRecord {
+                            owner_id: first_w,
+                            owner_name: citizens[first_w].full_name(),
+                            from_year: year,
+                            to_year: None,
+                            how_acquired: "Guild Charter".into(),
+                        });
+                    }
+                }
+            }
+            for (wid, old_oid) in succession_queue {
+                if let Some(hist) = building_history.get_mut(&wid) {
+                    if let Some(last) = hist.last_mut() {
+                        if last.to_year.is_none() {
+                            last.to_year = Some(year);
+                        }
+                    }
+                }
+                current_owner.remove(&wid);
+                let bkind = city.buildings[wid].kind;
+                let bname = city.buildings[wid].name.clone();
+
+                // Score adult kin (children / spouse) vs. trusted coworkers/apprentices!
+                let mut best_kin: Option<(usize, f32)> = None;
+                let mut kin_ids: Vec<usize> = citizens[old_oid].children.clone();
+                if let Some(sp) = citizens[old_oid].spouse_id {
+                    kin_ids.push(sp);
+                }
+                for kid in kin_ids {
+                    let kc = &citizens[kid];
+                    if !kc.is_alive() || matches!(kc.profession, Profession::Child | Profession::Elder) {
+                        continue;
+                    }
+                    let same_trade = kc.profession.preferred_building() == bkind;
+                    let works_here = kc.workplace_id == Some(wid);
+                    let mut sc = 50.0
+                        + if same_trade { 24.0 } else { 0.0 }
+                        + if works_here { 18.0 } else { 0.0 }
+                        + kc.craft_skill as f32 * 0.55
+                        + kc.personality.honesty as f32 * 0.40;
+                    if kc.craft_skill < 42 {
+                        sc -= 22.0; // Unskilled heir penalty
+                    }
+                    if kc.personality.honesty < 36 {
+                        sc -= 26.0; // Untrustworthy heir penalty
+                    }
+                    if citizens[old_oid].rivals.contains(&kid) {
+                        sc -= 45.0;
+                    }
+                    if best_kin.map(|(_, bs)| sc > bs).unwrap_or(true) {
+                        best_kin = Some((kid, sc));
+                    }
+                }
+
+                let mut best_app: Option<(usize, f32)> = None;
+                for c in &citizens {
+                    if !c.is_alive() || c.id == old_oid || c.workplace_id != Some(wid) {
+                        continue;
+                    }
+                    if best_kin.map(|(k, _)| k == c.id).unwrap_or(false) {
+                        continue;
+                    }
+                    let mut sc = 34.0
+                        + c.craft_skill as f32 * 0.85
+                        + c.personality.honesty as f32 * 0.45
+                        + c.personality.empathy as f32 * 0.25;
+                    if citizens[old_oid].friends.contains(&c.id) {
+                        sc += 14.0;
+                    }
+                    if citizens[old_oid].rivals.contains(&c.id) {
+                        sc -= 28.0;
+                    }
+                    if best_app.map(|(_, bs)| sc > bs).unwrap_or(true) {
+                        best_app = Some((c.id, sc));
+                    }
+                }
+
+                let (winner_opt, how_str, passed_over_kin) = match (best_kin, best_app) {
+                    (Some((kid, ks)), Some((aid, ascore))) => {
+                        if ascore > ks {
+                            (Some(aid), "Trusted Apprentice (Overrode Kin)", Some(kid))
+                        } else {
+                            (Some(kid), "Inherited (Kin)", None)
+                        }
+                    }
+                    (Some((kid, _)), None) => (Some(kid), "Inherited (Kin)", None),
+                    (None, Some((aid, _))) => (Some(aid), "Trusted Apprentice", None),
+                    (None, None) => {
+                        let guild_pick = citizens
+                            .iter()
+                            .filter(|c| {
+                                c.is_alive()
+                                    && c.id != old_oid
+                                    && c.profession.preferred_building() == bkind
+                                    && !current_owner.values().any(|&o| o == c.id)
+                            })
+                            .max_by_key(|c| c.craft_skill as i32 + c.personality.honesty as i32 / 2)
+                            .map(|c| c.id);
+                        (guild_pick, "Guild Charter", None)
+                    }
+                };
+
+                if let Some(win_id) = winner_opt {
+                    citizens[win_id].workplace_id = Some(wid);
+                    current_owner.insert(wid, win_id);
+                    let wname = citizens[win_id].full_name();
+                    let old_name = citizens[old_oid].full_name();
+                    building_history.entry(wid).or_default().push(OwnershipRecord {
+                        owner_id: win_id,
+                        owner_name: wname.clone(),
+                        from_year: year,
+                        to_year: None,
+                        how_acquired: how_str.into(),
+                    });
+                    citizens[win_id].biography.push(LifeEvent {
+                        year,
+                        text: format!("Succeeded {old_name} as Master Proprietor of {bname} ({how_str})."),
+                    });
+                    if let Some(kid) = passed_over_kin {
+                        citizens[kid].biography.push(LifeEvent {
+                            year,
+                            text: format!("Passed over for {bname} in favor of trusted apprentice {wname}."),
+                        });
+                        if !citizens[kid].rivals.contains(&win_id) && citizens[kid].rivals.len() < 4 {
+                            citizens[kid].rivals.push(win_id);
+                        }
+                        if !citizens[win_id].rivals.contains(&kid) && citizens[win_id].rivals.len() < 4 {
+                            citizens[win_id].rivals.push(kid);
+                        }
+                    }
                 }
             }
 
@@ -922,6 +1119,7 @@ impl Society {
             living_ids,
             books,
             next_fact_id,
+            building_history,
         }
     }
 

@@ -2026,9 +2026,19 @@ impl LiveWorld {
         };
 
         // Record Fog-of-War Social Notebook encounter & detect any stale-intel deltas!
-        let notebook_updates = self
+        let mut notebook_updates = self
             .politics
             .record_player_encounter(&player_name, citizen_id, topic, cur_abs, society);
+
+        // Asking a worker about 'work' or 'gossip' unlocks deep lineage & succession intel for their workplace!
+        if matches!(topic, "work" | "gossip") {
+            if let Some(wid) = citizen.workplace_id {
+                let b_ups = self
+                    .politics
+                    .record_building_visit(&player_name, wid, true, city, society, cur_abs);
+                notebook_updates.extend(b_ups);
+            }
+        }
 
         let matching: Vec<KnownFact> = if topic == "greeting" {
             citizen.facts.iter().filter(|f| f.category == "self").cloned().collect()
@@ -2128,16 +2138,41 @@ impl LiveWorld {
                     lines.join(" ")
                 }
             }
-            _ => self.phraser.phrase(
-                citizen,
-                &agent.task_label,
-                topic,
-                &matching,
-                rep,
-                &city.name,
-                agent.mood,
-                shortage_hint,
-            ),
+            _ => {
+                let mut base = self.phraser.phrase(
+                    citizen,
+                    &agent.task_label,
+                    topic,
+                    &matching,
+                    rep,
+                    &city.name,
+                    agent.mood,
+                    shortage_hint,
+                );
+                if topic == "work" {
+                    if let Some(wid) = citizen.workplace_id {
+                        let bname = &city.buildings[wid].name;
+                        if let Some(&owner_id) = self.politics.shop_owners.get(&wid) {
+                            let oname = society.citizens[owner_id].full_name();
+                            if let Some(ev) = self.politics.evaluate_succession(wid, city, society) {
+                                if ev.contested {
+                                    let rname = ev.runner_up_name.as_deref().unwrap_or("a rival");
+                                    base.push_str(&format!(
+                                        " Master {oname} runs {bname}, though folks whisper about the succession — {} ({}) leads {} in the master's eyes.",
+                                        ev.heir_name, ev.heir_reason, rname
+                                    ));
+                                } else {
+                                    base.push_str(&format!(
+                                        " Master {oname} runs {bname}, and {} ({}) is expected to take over one day.",
+                                        ev.heir_name, ev.heir_reason
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                base
+            }
         };
 
         // Check for goal-linked Favor Offer or Deliverable Favors for this speaker!
