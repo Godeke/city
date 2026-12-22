@@ -341,7 +341,7 @@ export class CityView {
     this.scene.add(plaza);
   }
 
-  buildTerrainRibbonRoad(r, mat) {
+  buildTerrainRibbonRoad(r, mat, yLift = 0.07, curbMat = null) {
     const dx = r.x2 - r.x1;
     const dz = r.z2 - r.z1;
     const len = Math.hypot(dx, dz);
@@ -352,6 +352,13 @@ export class CityView {
     const hw = r.w * 0.5;
     const tileLen = 3.2;
 
+    const sampleY = (sx, sz, lift) => {
+      if (this.city.has_river && Math.abs(sx) <= 4.7 && Math.abs(sz - this.city.river_z_offset) <= 13.0) {
+        return Math.max(this.terrainHeight(sx, sz), 0.78);
+      }
+      return this.terrainHeight(sx, sz) + lift;
+    };
+
     const verts = [];
     const uvs = [];
     const indices = [];
@@ -361,14 +368,8 @@ export class CityView {
       const cz = r.z1 + dz * t;
       const lx = cx - px * hw, lz = cz - pz * hw;
       const rx = cx + px * hw, rz = cz + pz * hw;
-      const sampleY = (sx, sz) => {
-        if (this.city.has_river && Math.abs(sx) <= 4.7 && Math.abs(sz - this.city.river_z_offset) <= 13.0) {
-          return Math.max(this.terrainHeight(sx, sz), 0.78);
-        }
-        return this.terrainHeight(sx, sz) + 0.07;
-      };
-      verts.push(lx, sampleY(lx, lz), lz);
-      verts.push(rx, sampleY(rx, rz), rz);
+      verts.push(lx, sampleY(lx, lz, yLift), lz);
+      verts.push(rx, sampleY(rx, rz, yLift), rz);
       const vCoord = (t * len) / tileLen;
       uvs.push(0, vCoord, r.w / tileLen, vCoord);
       if (i < steps) {
@@ -386,14 +387,67 @@ export class CityView {
     geo.computeVertexNormals();
     const mesh = new THREE.Mesh(geo, mat);
     this.scene.add(mesh);
+
+    // Dressed raised stone curb ribbons flanking Grand Paved Boulevards
+    if (curbMat) {
+      const curbW = 0.36;
+      for (const side of [-1, 1]) {
+        const cVerts = [];
+        const cUvs = [];
+        const cIdx = [];
+        for (let i = 0; i <= steps; i++) {
+          const t = i / steps;
+          const cx = r.x1 + dx * t;
+          const cz = r.z1 + dz * t;
+          const innerOff = side * (hw - 0.04);
+          const outerOff = side * (hw + curbW);
+          const ix = cx + px * innerOff, iz = cz + pz * innerOff;
+          const ox = cx + px * outerOff, oz = cz + pz * outerOff;
+          // Dip curbs flush across central plaza disc & river bridge
+          const inPlaza = Math.hypot(cx, cz) < 16.5;
+          const lift = inPlaza ? yLift - 0.03 : yLift + 0.055;
+          cVerts.push(ix, sampleY(ix, iz, lift), iz);
+          cVerts.push(ox, sampleY(ox, oz, lift), oz);
+          cUvs.push(0, (t * len) / 2.2, 0.25, (t * len) / 2.2);
+          if (i < steps) {
+            const a = i * 2, b = a + 1, c = a + 2, d = a + 3;
+            if (side > 0) cIdx.push(a, b, c, b, d, c);
+            else cIdx.push(a, c, b, b, c, d);
+          }
+        }
+        const cGeo = new THREE.BufferGeometry();
+        cGeo.setAttribute('position', new THREE.Float32BufferAttribute(cVerts, 3));
+        cGeo.setAttribute('uv', new THREE.Float32BufferAttribute(cUvs, 2));
+        cGeo.setIndex(cIdx);
+        cGeo.computeVertexNormals();
+        this.scene.add(new THREE.Mesh(cGeo, curbMat));
+      }
+    }
   }
 
   buildRoadsAndWalls() {
-    const pavedMat = new THREE.MeshStandardMaterial({
-      color: 0xbcb5a6,
+    // 4 visually distinct road surfaces!
+    const boulevardMat = new THREE.MeshStandardMaterial({
+      color: 0x9b958b,
       map: this.tex.cobblestone.map,
       bumpMap: this.tex.cobblestone.bumpMap,
-      bumpScale: 0.06,
+      bumpScale: 0.065,
+      roughness: 0.88,
+      side: THREE.DoubleSide,
+    });
+    const curbMat = new THREE.MeshStandardMaterial({
+      color: 0xc2bbb0,
+      map: this.tex.ashlarStone.map,
+      bumpMap: this.tex.ashlarStone.bumpMap,
+      bumpScale: 0.05,
+      roughness: 0.86,
+      side: THREE.DoubleSide,
+    });
+    const wardLaneMat = new THREE.MeshStandardMaterial({
+      color: 0xc8bfa8,
+      map: this.tex.wardFlagstone.map,
+      bumpMap: this.tex.wardFlagstone.bumpMap,
+      bumpScale: 0.055,
       roughness: 0.9,
       side: THREE.DoubleSide,
     });
@@ -405,9 +459,50 @@ export class CityView {
       roughness: 0.95,
       side: THREE.DoubleSide,
     });
+    const oldScarMat = new THREE.MeshStandardMaterial({
+      color: 0xa2a88a,
+      map: this.tex.oldScarCobble.map,
+      bumpMap: this.tex.oldScarCobble.bumpMap,
+      bumpScale: 0.045,
+      roughness: 0.96,
+      side: THREE.DoubleSide,
+    });
 
     for (const r of this.city.roads) {
-      this.buildTerrainRibbonRoad(r, r.paved ? pavedMat : dirtMat);
+      const surf = r.surface || (r.paved ? 'boulevard' : 'dirt_track');
+      if (surf === 'boulevard') {
+        this.buildTerrainRibbonRoad(r, boulevardMat, 0.08, curbMat);
+      } else if (surf === 'ward_lane') {
+        this.buildTerrainRibbonRoad(r, wardLaneMat, 0.068, null);
+      } else if (surf === 'old_scar') {
+        this.buildTerrainRibbonRoad(r, oldScarMat, 0.045, null);
+      } else {
+        this.buildTerrainRibbonRoad(r, dirtMat, 0.056, null);
+      }
+    }
+
+    // Terrain-conforming cobblestone Ward Squares around neighborhood wells & courtyards
+    for (const sq of this.city.squares || []) {
+      const sqGeo = new THREE.PlaneGeometry(sq.r * 2, sq.r * 2, 10, 10);
+      sqGeo.rotateX(-Math.PI / 2);
+      const sp = sqGeo.attributes.position;
+      for (let i = 0; i < sp.count; i++) {
+        const vx = sp.getX(i);
+        const vz = sp.getZ(i);
+        const rad = Math.hypot(vx, vz);
+        if (rad > sq.r) {
+          sp.setX(i, (vx / rad) * sq.r);
+          sp.setZ(i, (vz / rad) * sq.r);
+        }
+        const wx = sq.x + sp.getX(i);
+        const wz = sq.z + sp.getZ(i);
+        sp.setY(i, this.terrainHeight(wx, wz) + 0.064);
+      }
+      scalePlaneUVs(sqGeo, sq.r * 0.58, sq.r * 0.58);
+      sqGeo.computeVertexNormals();
+      const sqMesh = new THREE.Mesh(sqGeo, wardLaneMat);
+      sqMesh.position.set(sq.x, 0, sq.z);
+      this.scene.add(sqMesh);
     }
 
     const wallMat = new THREE.MeshStandardMaterial({

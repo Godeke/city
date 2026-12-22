@@ -337,6 +337,68 @@ function genBrick(seed) {
   return { map: finishTexture(ac, true), bumpMap: finishTexture(bc, false) };
 }
 
+function genWardFlagstone(seed) {
+  const size = 256;
+  const [ac, a] = makeCanvas(size);
+  const [bc, b] = makeCanvas(size);
+  const rng = makeRng(seed);
+
+  a.fillStyle = '#8b8374';
+  a.fillRect(0, 0, size, size);
+  b.fillStyle = '#3c3c3c';
+  b.fillRect(0, 0, size, size);
+
+  const rows = 6;
+  const rh = size / rows;
+  for (let r = 0; r < rows; r++) {
+    let x = -((r % 2) * 24);
+    while (x < size) {
+      const cw = 34 + rng() * 28;
+      const shade = 186 + Math.round((rng() - 0.5) * 28);
+      const warm = Math.round(10 + (rng() - 0.5) * 10);
+      a.fillStyle = `rgb(${shade + warm}, ${shade + 4}, ${shade - 8})`;
+      a.fillRect(x + 2.5, r * rh + 2.5, cw - 5, rh - 5);
+      a.fillStyle = 'rgba(255,255,255,0.08)';
+      a.fillRect(x + 3, r * rh + 3, cw - 6, 3);
+      const bh = 180 + Math.round((rng() - 0.5) * 32);
+      b.fillStyle = `rgb(${bh},${bh},${bh})`;
+      b.fillRect(x + 3, r * rh + 3, cw - 6, rh - 6);
+      x += cw;
+    }
+  }
+  return { map: finishTexture(ac, true), bumpMap: finishTexture(bc, false) };
+}
+
+function genOldScarCobble(seed) {
+  const size = 256;
+  const [ac, a] = makeCanvas(size);
+  const [bc, b] = makeCanvas(size);
+  const rng = makeRng(seed);
+
+  // Mossy earth & grass overtaking sunken Era 1 stones
+  a.fillStyle = '#6c7652';
+  a.fillRect(0, 0, size, size);
+  b.fillStyle = '#555555';
+  b.fillRect(0, 0, size, size);
+
+  for (let i = 0; i < 48; i++) {
+    const x = rng() * size;
+    const y = rng() * size;
+    const rw = 14 + rng() * 22;
+    const rh = 10 + rng() * 18;
+    const shade = 148 + Math.round((rng() - 0.5) * 34);
+    a.fillStyle = `rgba(${shade}, ${shade - 4}, ${shade - 12}, ${0.55 + rng() * 0.35})`;
+    a.fillRect(x, y, rw, rh);
+    b.fillStyle = '#b4b4b4';
+    b.fillRect(x + 1, y + 1, rw - 2, rh - 2);
+  }
+  for (let i = 0; i < 240; i++) {
+    a.fillStyle = rng() < 0.6 ? 'rgba(72, 98, 52, 0.28)' : 'rgba(104, 88, 62, 0.24)';
+    a.fillRect(rng() * size, rng() * size, 6 + rng() * 14, 4 + rng() * 10);
+  }
+  return { map: finishTexture(ac, true), bumpMap: finishTexture(bc, false) };
+}
+
 let cached = null;
 
 export function getCityTextures() {
@@ -350,6 +412,8 @@ export function getCityTextures() {
     floorPlanks: genWoodPlanks(606, false, true),
     roofShingles: genRoofShingles(707),
     cobblestone: genCobblestone(808),
+    wardFlagstone: genWardFlagstone(848),
+    oldScarCobble: genOldScarCobble(888),
     dirtRoad: genDirtAndMeadow(909, true),
     meadowGround: genDirtAndMeadow(1010, false),
     brick: genBrick(1111),

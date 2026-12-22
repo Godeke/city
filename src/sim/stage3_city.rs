@@ -61,8 +61,11 @@ impl CityNavGrid {
             }
         }
 
-        // 2. Mark roads as preferred cost (1)
+        // 2. Mark active roads and ward squares as preferred cost (1)
         for r in &city.roads {
+            if r.retired {
+                continue;
+            }
             let dx = r.x2 - r.x1;
             let dz = r.z2 - r.z1;
             let len = (dx * dx + dz * dz).sqrt();
@@ -468,6 +471,25 @@ impl Building {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoadSurface {
+    Boulevard, // Dark dressed cobblestone with stone curbs (grand avenues)
+    WardLane,  // Lighter weathered flagstone/cobble (inner rings & ward connectors)
+    DirtTrack, // Packed warm earth (suburb & farm tracks)
+    OldScar,   // Faint broken mossy cobble remnants of retired Era 1-2 tracks
+}
+
+impl RoadSurface {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RoadSurface::Boulevard => "boulevard",
+            RoadSurface::WardLane => "ward_lane",
+            RoadSurface::DirtTrack => "dirt_track",
+            RoadSurface::OldScar => "old_scar",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RoadSegment {
     pub x1: f32,
@@ -476,6 +498,17 @@ pub struct RoadSegment {
     pub z2: f32,
     pub width: f32,
     pub paved: bool,
+    pub era_built: u8,
+    pub surface: RoadSurface,
+    pub retired: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct WardSquare {
+    pub x: f32,
+    pub z: f32,
+    pub radius: f32,
+    pub name: String,
 }
 
 #[derive(Clone, Debug)]
@@ -552,6 +585,7 @@ pub struct City {
     pub spawn_z: f32,
     pub buildings: Vec<Building>,
     pub roads: Vec<RoadSegment>,
+    pub squares: Vec<WardSquare>,
     pub walls: Vec<WallSegment>,
     pub monuments: Vec<CityMonument>,
     pub trees: Vec<TreeProp>,
@@ -618,6 +652,7 @@ impl City {
             spawn_z: -94.0, // Arriving as a traveler just outside the North Gate!
             buildings: Vec::new(),
             roads: Vec::new(),
+            squares: Vec::new(),
             walls: Vec::new(),
             monuments: Vec::new(),
             trees: Vec::new(),
@@ -631,45 +666,110 @@ impl City {
             },
         };
 
-        // 1. Road Network: Grand Cross Avenues + Inner Ring + Outer Suburb Lanes
-        city.roads.push(RoadSegment { x1: 0.0, z1: -185.0, x2: 0.0, z2: 185.0, width: 8.0, paved: true });
-        city.roads.push(RoadSegment { x1: -185.0, z1: 0.0, x2: 185.0, z2: 0.0, width: 8.0, paved: true });
+        // Helper: exact 2D segment-vs-expanded-OBB overlap test (guarantees ZERO building-road overlaps!)
+        fn obb_overlaps_segment(
+            cx: f32,
+            cz: f32,
+            w: f32,
+            d: f32,
+            facing: f32,
+            x1: f32,
+            z1: f32,
+            x2: f32,
+            z2: f32,
+            half_road_w: f32,
+            margin: f32,
+        ) -> bool {
+            let c = facing.cos();
+            let s = facing.sin();
+            let to_local = |wx: f32, wz: f32| -> (f32, f32) {
+                let dx = wx - cx;
+                let dz = wz - cz;
+                (dx * c - dz * s, dx * s + dz * c)
+            };
+            let (ax, az) = to_local(x1, z1);
+            let (bx, bz) = to_local(x2, z2);
+            let hw = w * 0.5 + half_road_w + margin;
+            let hd = d * 0.5 + half_road_w + margin;
 
-        // Inner octagonal ring road inside the medieval walls
-        let ring_pts = 8usize;
-        let ring_r = 56.0f32;
-        for i in 0..ring_pts {
-            let a0 = (i as f32 / ring_pts as f32) * std::f32::consts::TAU;
-            let a1 = ((i + 1) as f32 / ring_pts as f32) * std::f32::consts::TAU;
+            // Liang-Barsky slab intersection of segment [0, 1] with [-hw, hw] x [-hd, hd]
+            let dx = bx - ax;
+            let dz = bz - az;
+            let mut t0 = 0.0f32;
+            let mut t1 = 1.0f32;
+            let clip = |p: f32, q: f32, t0: &mut f32, t1: &mut f32| -> bool {
+                if p.abs() < 1e-6 {
+                    return q >= 0.0;
+                }
+                let r = q / p;
+                if p < 0.0 {
+                    if r > *t1 { return false; }
+                    if r > *t0 { *t0 = r; }
+                } else {
+                    if r < *t0 { return false; }
+                    if r < *t1 { *t1 = r; }
+                }
+                true
+            };
+            clip(-dx, ax + hw, &mut t0, &mut t1)
+                && clip(dx, hw - ax, &mut t0, &mut t1)
+                && clip(-dz, az + hd, &mut t0, &mut t1)
+                && clip(dz, hd - az, &mut t0, &mut t1)
+                && t0 <= t1
+        }
+
+        // Helper: 2D Separating Axis Theorem (SAT) test between two oriented building footprints + gap
+        fn obb_overlaps_obb(
+            x1: f32, z1: f32, w1: f32, d1: f32, f1: f32,
+            x2: f32, z2: f32, w2: f32, d2: f32, f2: f32,
+            gap: f32,
+        ) -> bool {
+            let hw1 = w1 * 0.5 + gap * 0.5;
+            let hd1 = d1 * 0.5 + gap * 0.5;
+            let hw2 = w2 * 0.5 + gap * 0.5;
+            let hd2 = d2 * 0.5 + gap * 0.5;
+            let (c1, s1) = (f1.cos(), f1.sin());
+            let (c2, s2) = (f2.cos(), f2.sin());
+            let dx = x2 - x1;
+            let dz = z2 - z1;
+            let axes = [(c1, -s1), (s1, c1), (c2, -s2), (s2, c2)];
+            for (ax, az) in axes {
+                let dist = (dx * ax + dz * az).abs();
+                let r1 = hw1 * (c1 * ax - s1 * az).abs() + hd1 * (s1 * ax + c1 * az).abs();
+                let r2 = hw2 * (c2 * ax - s2 * az).abs() + hd2 * (s2 * ax + c2 * az).abs();
+                if dist > r1 + r2 {
+                    return false;
+                }
+            }
+            true
+        }
+
+        // =====================================================================
+        // ERA 1 (Founding Settlement): Crooked Dirt Tracks, Hilltop Core & Ruins
+        // =====================================================================
+        // Organic Era 1 dirt trade shortcuts converging on the hilltop cairn & river ford
+        let era1_tracks = vec![
+            // Crooked northwest & northeast hilltop tracks (later partially superseded by Era 2 walls & halls!)
+            (-64.0, -44.0, -18.0, -18.0),
+            (62.0, -46.0, 20.0, -16.0),
+            (-58.0, 42.0, -18.0, 18.0),
+            (60.0, 44.0, 18.0, 18.0),
+            // Early winding north-south & east-west footpaths before Era 2 straightening
+            (-4.0, -90.0, 0.0, 0.0),
+            (0.0, 0.0, 4.0, 95.0),
+        ];
+        for (x1, z1, x2, z2) in era1_tracks {
             city.roads.push(RoadSegment {
-                x1: a0.cos() * ring_r,
-                z1: a0.sin() * ring_r,
-                x2: a1.cos() * ring_r,
-                z2: a1.sin() * ring_r,
-                width: 5.5,
-                paved: true,
+                x1, z1, x2, z2,
+                width: 4.4,
+                paved: false,
+                era_built: 1,
+                surface: RoadSurface::DirtTrack,
+                retired: false,
             });
         }
-        // Outer Renaissance boulevard ring
-        let outer_r = 122.0f32;
-        for i in 0..12 {
-            let a0 = (i as f32 / 12.0) * std::f32::consts::TAU;
-            let a1 = ((i + 1) as f32 / 12.0) * std::f32::consts::TAU;
-            let z0 = a0.sin() * outer_r;
-            let z1 = a1.sin() * outer_r;
-            if z0 < 92.0 && z1 < 92.0 {
-                city.roads.push(RoadSegment {
-                    x1: a0.cos() * outer_r,
-                    z1: z0,
-                    x2: a1.cos() * outer_r,
-                    z2: z1,
-                    width: 4.5,
-                    paved: false,
-                });
-            }
-        }
 
-        // 2. Era 2 Defensive Stone Walls with 4 Cardinal Gates at radius ~82m
+        // Era 2 Defensive Stone Walls geometry (r = 82m) known to layout checks
         let wall_r = 82.0f32;
         let wall_h = 5.5 + settle.fortifications as f32 * 1.1;
         let wall_segs = 16usize;
@@ -677,7 +777,6 @@ impl City {
             let a0 = (i as f32 / wall_segs as f32) * std::f32::consts::TAU;
             let a1 = ((i + 1) as f32 / wall_segs as f32) * std::f32::consts::TAU;
             let mid = (a0 + a1) * 0.5;
-            // Leave wide open gates on the 4 cardinal avenues (0, PI/2, PI, 3PI/2)
             let is_gate = (mid.sin().abs() < 0.22) || (mid.cos().abs() < 0.22);
             city.walls.push(WallSegment {
                 x1: a0.cos() * wall_r,
@@ -689,13 +788,13 @@ impl City {
             });
         }
 
-        // 3. Monuments materialized directly from Stage 2 history!
+        // Central & Ward Monuments materialized from Stage 2 history
         for (idx, m_title) in settle.monuments.iter().take(4).enumerate() {
             let (mx, mz) = match idx {
-                0 => (0.0, 0.0),       // Central Plaza Founder's Monument
-                1 => (26.0, -24.0),    // Northeast Square
-                2 => (-26.0, 24.0),    // Southwest Square
-                _ => (-26.0, -24.0),   // Northwest Square
+                0 => (0.0, 0.0),
+                1 => (31.0, -24.0),
+                2 => (-31.0, 24.0),
+                _ => (-31.0, -24.0),
             };
             let my = city.terrain_height(mx, mz);
             city.monuments.push(CityMonument {
@@ -724,52 +823,67 @@ impl City {
             });
         }
 
-        // Helper for collision-free placement against existing buildings, roads, river, and walls
+        // Strict collision-free parcel placement against EVERY active road, square, wall, river & building!
         let try_place = |city: &mut City,
-                             rng: &mut Rng,
-                             kind: BuildingKind,
-                             name: String,
-                             district: &str,
-                             era: u8,
-                             x: f32,
-                             z: f32,
-                             w: f32,
-                             d: f32,
-                             floors: u8,
-                             facing: f32,
-                             history_note: String| -> bool {
-            // Avoid river channel
-            if city.has_river && (z - city.river_center_z(x)).abs() < 15.0 + d * 0.5 {
+                         rng: &mut Rng,
+                         kind: BuildingKind,
+                         name: String,
+                         district: &str,
+                         era: u8,
+                         x: f32,
+                         z: f32,
+                         w: f32,
+                         d: f32,
+                         floors: u8,
+                         facing: f32,
+                         min_side_gap: f32,
+                         history_note: String| -> bool {
+            // 1. River channel clearance
+            if city.has_river && (z - city.river_center_z(x)).abs() < 15.0 + d * 0.55 {
                 return false;
             }
-            // Avoid main cross roads (width 8 -> keep clear +-6.5m)
-            let rad = (w.max(d) * 0.5) + 1.8;
-            if x.abs() < 6.8 + rad * 0.72 && z.abs() < 190.0 {
-                // Allow placement cleanly beside avenue if edge clears road
-                if x.abs() - w * 0.5 < 5.4 {
-                    return false;
-                }
-            }
-            if z.abs() < 6.8 + rad * 0.72 && x.abs() < 190.0 {
-                if z.abs() - d * 0.5 < 5.4 {
-                    return false;
-                }
-            }
-            // Keep central plaza clear
-            if (x * x + z * z).sqrt() < 12.0 + rad * 0.5 {
-                return false;
-            }
-            // Keep clear of city wall ring
+            // 2. Central plaza clearance (r = 16m disc)
+            let rad = (w.max(d) * 0.5) + 1.2;
             let dist_c = (x * x + z * z).sqrt();
-            if (dist_c - wall_r).abs() < 5.5 + rad * 0.6 {
+            if dist_c < 16.5 + rad * 0.72 {
                 return false;
             }
-            // Keep clear of existing buildings
+            // 3. Ward cobblestone squares clearance
+            for sq in &city.squares {
+                let dsq = ((x - sq.x).powi(2) + (z - sq.z).powi(2)).sqrt();
+                if dsq < sq.radius + rad * 0.72 {
+                    return false;
+                }
+            }
+            // 4. City rampart wall ring clearance
+            if (dist_c - wall_r).abs() < 5.2 + rad * 0.75 {
+                return false;
+            }
+            // 5. EXACT OBB-vs-Road-Segment clearance against EVERY active road!
+            for r in &city.roads {
+                if r.retired {
+                    continue;
+                }
+                if obb_overlaps_segment(x, z, w, d, facing, r.x1, r.z1, r.x2, r.z2, r.width * 0.5, 0.55) {
+                    return false;
+                }
+            }
+            // 6. Keep clear of existing buildings (exact 2D SAT OBB separation with era-appropriate side gap!)
             for b in &city.buildings {
-                let min_sep = (b.width.max(b.depth) * 0.5) + (w.max(d) * 0.5) + 2.4;
-                let dx = b.x - x;
-                let dz = b.z - z;
-                if dx * dx + dz * dz < min_sep * min_sep {
+                let gap = min_side_gap.max(if b.era_built <= 2 && era <= 2 { 2.6 } else { 1.35 });
+                if obb_overlaps_obb(x, z, w, d, facing, b.x, b.z, b.width, b.depth, b.facing, gap) {
+                    return false;
+                }
+            }
+            // 7. Keep doorway pad clear of other buildings & walls
+            let door_off = d * 0.5 + 1.6;
+            let door_x = x + facing.sin() * door_off;
+            let door_z = z + facing.cos() * door_off;
+            if ((door_x * door_x + door_z * door_z).sqrt() - wall_r).abs() < 3.6 {
+                return false;
+            }
+            for b in &city.buildings {
+                if b.contains_world(door_x, door_z) {
                     return false;
                 }
             }
@@ -787,11 +901,6 @@ impl City {
             } else {
                 3.2
             };
-
-            // Front door sits on local +Z face rotated by `facing`
-            let door_off = d * 0.5 + 1.6;
-            let door_x = x + facing.sin() * door_off;
-            let door_z = z + facing.cos() * door_off;
             let (props, workstations) = generate_interior_props(kind, w, d, rng);
 
             let id = city.buildings.len();
@@ -822,7 +931,145 @@ impl City {
             true
         };
 
-        // 4. Era 1 & 2 Anchor Civic & Guild Buildings around the Historic Core
+        // Helper: retire any Era 1-2 track superseded by newer avenues or civic halls (converting clean outer stub into an OldScar!)
+        let mut retired_tracks_count = 0usize;
+        let retire_superseded_tracks = |city: &mut City, retired_count: &mut usize| {
+            // Convert Era 1 winding dirt shortcuts into retired mossy scars trimmed cleanly outside the inner 28m plaza/halls
+            let mut next_roads = Vec::with_capacity(city.roads.len());
+            for r in city.roads.drain(..) {
+                if r.era_built == 1 && !r.retired {
+                    *retired_count += 1;
+                    // Keep short mossy outer-stub scars on two diagonal tracks so players can trace old Era 1 paths!
+                    let len = ((r.x2 - r.x1).powi(2) + (r.z2 - r.z1).powi(2)).sqrt();
+                    let is_diag = (r.x1.abs() > 25.0) && (r.z1.abs() > 25.0);
+                    if is_diag && len > 20.0 {
+                        // Trim back to an outer stub (t = 0.0 .. 0.36) well outside core halls & inner ring
+                        let sx2 = r.x1 + (r.x2 - r.x1) * 0.34;
+                        let sz2 = r.z1 + (r.z2 - r.z1) * 0.34;
+                        next_roads.push(RoadSegment {
+                            x1: r.x1,
+                            z1: r.z1,
+                            x2: sx2,
+                            z2: sz2,
+                            width: 3.4,
+                            paved: false,
+                            era_built: 1,
+                            surface: RoadSurface::OldScar,
+                            retired: true,
+                        });
+                    }
+                    // Otherwise fully demolished & replaced by the Era 2 paved street network!
+                } else {
+                    next_roads.push(r);
+                }
+            }
+            city.roads = next_roads;
+        };
+
+        // =====================================================================
+        // ERA 2 (Walled Medieval Town): Grand Cross Boulevards, Inner Ring & Core Halls
+        // =====================================================================
+        retire_superseded_tracks(&mut city, &mut retired_tracks_count);
+
+        // Grand Paved Cross Boulevards (dark dressed cobblestone with curbs!)
+        city.roads.push(RoadSegment {
+            x1: 0.0, z1: -185.0, x2: 0.0, z2: 185.0,
+            width: 8.0, paved: true, era_built: 2, surface: RoadSurface::Boulevard, retired: false,
+        });
+        city.roads.push(RoadSegment {
+            x1: -185.0, z1: 0.0, x2: 185.0, z2: 0.0,
+            width: 8.0, paved: true, era_built: 2, surface: RoadSurface::Boulevard, retired: false,
+        });
+
+        // Era 2 Polygonal Inner Ring Road inside the medieval walls (r = 56m)
+        let ring_pts = 8usize;
+        let ring_r = 56.0f32;
+        for i in 0..ring_pts {
+            let a0 = (i as f32 / ring_pts as f32) * std::f32::consts::TAU;
+            let a1 = ((i + 1) as f32 / ring_pts as f32) * std::f32::consts::TAU;
+            city.roads.push(RoadSegment {
+                x1: a0.cos() * ring_r,
+                z1: a0.sin() * ring_r,
+                x2: a1.cos() * ring_r,
+                z2: a1.sin() * ring_r,
+                width: 5.4,
+                paved: true,
+                era_built: 2,
+                surface: RoadSurface::WardLane,
+                retired: false,
+            });
+        }
+
+        // =====================================================================
+        // ERA 3 (Urban Renewal): Ward Cobblestone Squares & Straight Trade Connectors
+        // =====================================================================
+        city.squares.push(WardSquare { x: -31.0, z: -24.0, radius: 7.5, name: "Artisan Quarter Square".into() });
+        city.squares.push(WardSquare { x: 31.0, z: 24.0, radius: 7.5, name: "Market Ward Well Square".into() });
+        city.squares.push(WardSquare { x: -31.0, z: 24.0, radius: 7.5, name: "Tavern Courtyard".into() });
+
+        // Straight Era 3 ward connector lanes linking the grand avenues cleanly to the Inner Ring
+        let ward_lanes = [
+            (-31.0, 0.0, -31.0, -45.0),
+            (31.0, 0.0, 31.0, -45.0),
+            (-31.0, 0.0, -31.0, 45.0),
+            (31.0, 0.0, 31.0, 45.0),
+        ];
+        for (x1, z1, x2, z2) in ward_lanes {
+            city.roads.push(RoadSegment {
+                x1, z1, x2, z2,
+                width: 4.2,
+                paved: true,
+                era_built: 3,
+                surface: RoadSurface::WardLane,
+                retired: false,
+            });
+        }
+
+        // =====================================================================
+        // ERA 4 (Modern Suburbs): Outer Boulevard Ring & Radial Farmstead Tracks
+        // =====================================================================
+        let outer_r = 122.0f32;
+        for i in 0..12 {
+            let a0 = (i as f32 / 12.0) * std::f32::consts::TAU;
+            let a1 = ((i + 1) as f32 / 12.0) * std::f32::consts::TAU;
+            let z0 = a0.sin() * outer_r;
+            let z1 = a1.sin() * outer_r;
+            if z0 < 92.0 && z1 < 92.0 {
+                city.roads.push(RoadSegment {
+                    x1: a0.cos() * outer_r,
+                    z1: z0,
+                    x2: a1.cos() * outer_r,
+                    z2: z1,
+                    width: 4.8,
+                    paved: true,
+                    era_built: 4,
+                    surface: RoadSurface::WardLane,
+                    retired: false,
+                });
+            }
+        }
+        // Era 4 radial farmstead dirt tracks extending beyond the Outer Boulevard
+        for ang_deg in [38.0f32, 142.0, 218.0, 322.0] {
+            let a = ang_deg.to_radians();
+            let x1 = a.cos() * outer_r;
+            let z1 = a.sin() * outer_r;
+            let x2 = a.cos() * 176.0;
+            let z2 = a.sin() * 176.0;
+            if z1 < 88.0 && z2 < 88.0 {
+                city.roads.push(RoadSegment {
+                    x1, z1, x2, z2,
+                    width: 4.0,
+                    paved: false,
+                    era_built: 4,
+                    surface: RoadSurface::DirtTrack,
+                    retired: false,
+                });
+            }
+        }
+
+        // =====================================================================
+        // Place Era 1–3 Civic & Guild Anchor Landmarks cleanly fronting the avenues!
+        // =====================================================================
         let tavern_names = [
             "The Gilded Lantern",
             "The Copper Anchor",
@@ -830,21 +1077,22 @@ impl City {
             "The Old Milestone",
             "The Silver Stag",
         ];
+        // Positioned cleanly in the 4 historic quadrants clear of the 8m cross avenues, 4.2m ward connectors, & 56m ring!
         let anchors: Vec<(BuildingKind, String, &str, u8, f32, f32, f32, f32, u8, f32, String)> = vec![
             (
                 BuildingKind::Keep,
                 format!("Citadel of {}", settle.name),
                 "Old Core",
                 1,
-                -22.0, -22.0, 15.0, 14.0, 3, std::f32::consts::FRAC_PI_4,
-                format!("Original stone keep raised in Year {} by {}.", settle.founded_year, culture.name),
+                -15.5, -22.0, 14.0, 13.0, 3, std::f32::consts::FRAC_PI_2,
+                format!("Original stone keep raised in Year {} by {} with a generous courtyard.", settle.founded_year, culture.name),
             ),
             (
                 BuildingKind::Archive,
                 format!("Grand Archive of {}", settle.name),
                 "Old Core",
                 2,
-                22.0, -22.0, 14.0, 12.0, 2, -std::f32::consts::FRAC_PI_4,
+                15.5, -22.0, 13.5, 11.5, 2, -std::f32::consts::FRAC_PI_2,
                 "Houses the city's census rolls, genealogies, and chronicles of distant lands.".into(),
             ),
             (
@@ -852,7 +1100,7 @@ impl City {
                 format!("{} Exchange Hall", settle.primary_export),
                 "Market Ward",
                 2,
-                23.0, 22.0, 15.0, 11.0, 2, std::f32::consts::PI * 0.75,
+                16.0, 22.0, 14.0, 11.0, 2, -std::f32::consts::FRAC_PI_2,
                 format!("Covered guild hall where {} and regional imports are weighed and taxed.", settle.primary_export.to_lowercase()),
             ),
             (
@@ -860,7 +1108,7 @@ impl City {
                 format!("{} Tavern", rng.choose(&tavern_names).unwrap()),
                 "Market Ward",
                 2,
-                -22.0, 22.0, 12.0, 10.0, 2, std::f32::consts::PI * 0.25,
+                -15.5, 22.0, 12.0, 10.0, 2, std::f32::consts::FRAC_PI_2,
                 "Built atop an ancient stone cellar; the hub of evening rumors and travelers.".into(),
             ),
             (
@@ -868,7 +1116,7 @@ impl City {
                 format!("Hall of the {} Guild", settle.primary_export),
                 "Old Core",
                 3,
-                -15.0, -40.0, 13.0, 10.0, 2, std::f32::consts::FRAC_PI_2,
+                -14.5, -40.0, 12.5, 10.0, 2, std::f32::consts::FRAC_PI_2,
                 "Meeting hall of master artisans and trade charter holders.".into(),
             ),
             (
@@ -876,7 +1124,7 @@ impl City {
                 "Northgate Watchhouse".into(),
                 "Old Core",
                 2,
-                14.0, -64.0, 10.0, 9.0, 2, -std::f32::consts::FRAC_PI_2,
+                14.0, -68.0, 10.0, 9.0, 2, -std::f32::consts::FRAC_PI_2,
                 "Garrison post overlooking incoming caravans at the North Gate.".into(),
             ),
             (
@@ -884,7 +1132,7 @@ impl City {
                 "St. Alden Scriptorium".into(),
                 "Old Core",
                 3,
-                38.0, -15.0, 11.0, 9.0, 2, std::f32::consts::PI,
+                43.0, -13.0, 11.0, 9.0, 2, 0.0,
                 "Where clerks, apprentices, and guild children learn letters and reckoning.".into(),
             ),
             (
@@ -892,7 +1140,7 @@ impl City {
                 "Emberforge Smithy".into(),
                 "Artisan Quarter",
                 2,
-                -42.0, -15.0, 11.0, 9.0, 1, 0.0,
+                -43.0, -13.0, 11.0, 9.0, 1, 0.0,
                 "Continuous forge fire burning for four generations.".into(),
             ),
             (
@@ -900,7 +1148,7 @@ impl City {
                 "Golden Crust Bakehouse".into(),
                 "Market Ward",
                 2,
-                16.0, 42.0, 10.0, 8.0, 2, -std::f32::consts::FRAC_PI_2,
+                14.0, 40.0, 10.0, 8.5, 2, -std::f32::consts::FRAC_PI_2,
                 "Brick ovens feeding the Market Ward every dawn.".into(),
             ),
             (
@@ -908,7 +1156,7 @@ impl City {
                 "Nightshade & Mint Apothecary".into(),
                 "Market Ward",
                 3,
-                40.0, 15.0, 9.0, 8.0, 2, std::f32::consts::PI,
+                43.0, 13.0, 9.5, 8.0, 2, std::f32::consts::PI,
                 "Stocks dried herbs, tonics, and rare spices from distant lands.".into(),
             ),
             (
@@ -916,7 +1164,7 @@ impl City {
                 "Loomwright's Hall".into(),
                 "Artisan Quarter",
                 2,
-                -40.0, 16.0, 11.0, 9.0, 2, 0.0,
+                -43.0, 13.0, 11.0, 9.0, 2, std::f32::consts::PI,
                 "Dyes wool and linen with imported pigments.".into(),
             ),
             (
@@ -924,7 +1172,7 @@ impl City {
                 "Oakbeam Joinery".into(),
                 "Artisan Quarter",
                 3,
-                -16.0, 44.0, 11.0, 8.0, 1, std::f32::consts::FRAC_PI_2,
+                -14.5, 40.0, 11.0, 8.5, 1, std::f32::consts::FRAC_PI_2,
                 "Timber beams and furniture crafted from highland woods.".into(),
             ),
             (
@@ -932,7 +1180,7 @@ impl City {
                 "The Wayfarer's Rest Inn".into(),
                 "Northgate Suburb",
                 4,
-                -15.0, -98.0, 12.0, 10.0, 2, std::f32::consts::FRAC_PI_2,
+                -14.0, -98.0, 12.0, 10.0, 2, std::f32::consts::FRAC_PI_2,
                 "First stop for travelers arriving from the regional road.".into(),
             ),
             (
@@ -940,16 +1188,90 @@ impl City {
                 "Rivergate Bonded Stores".into(),
                 "River Ward",
                 3,
-                16.0, 68.0, 13.0, 9.0, 2, -std::f32::consts::FRAC_PI_2,
+                14.5, 68.0, 12.5, 9.0, 2, -std::f32::consts::FRAC_PI_2,
                 "Stores grain sacks, salt barrels, and regional caravan cargo.".into(),
             ),
         ];
 
         for (kind, name, dist, era, x, z, w, d, fl, fac, note) in anchors {
-            try_place(&mut city, &mut rng, kind, name, dist, era, x, z, w, d, fl, fac, note);
+            try_place(&mut city, &mut rng, kind, name, dist, era, x, z, w, d, fl, fac, 2.2, note);
         }
 
-        // 5. Additional Ward Workshops (Era 2–4) so our 400+ citizens distribute naturally (2–4 per shop)
+        // Helper: generate ordered street-fronting candidate parcels along active roads!
+        // Every parcel's front doorway (+Z local) faces perpendicularly STRAIGHT onto its road!
+        let collect_frontage_lots = |roads: &[RoadSegment], r_min: f32, r_max: f32, step_len: f32, setback_min: f32, setback_max: f32, rng: &mut Rng|
+            -> Vec<(f32, f32, f32, f32)> // (x, z, facing, setback_used)
+        {
+            let mut lots = Vec::new();
+            for r in roads {
+                if r.retired {
+                    continue;
+                }
+                let dx = r.x2 - r.x1;
+                let dz = r.z2 - r.z1;
+                let len = (dx * dx + dz * dz).sqrt();
+                if len < 10.0 {
+                    continue;
+                }
+                let ux = dx / len;
+                let uz = dz / len;
+                // Left normal (-uz, ux) and right normal (uz, -ux)
+                let count = ((len - 6.0) / step_len).floor().max(1.0) as usize;
+                for s in 0..=count {
+                    let dist_along = 4.0 + (s as f32) * step_len;
+                    if dist_along > len - 4.0 {
+                        break;
+                    }
+                    let px = r.x1 + ux * dist_along;
+                    let pz = r.z1 + uz * dist_along;
+                    let rc = (px * px + pz * pz).sqrt();
+                    if rc < r_min || rc > r_max {
+                        continue;
+                    }
+                    for side in [-1.0f32, 1.0f32] {
+                        let nx = -uz * side;
+                        let nz = ux * side;
+                        let setback = rng.range_f32(setback_min, setback_max);
+                        // Facing toward the road centerline = (-nx, -nz); local +Z maps to (sin(f), cos(f))
+                        let facing = (-nx).atan2(-nz);
+                        // Store road-curb point + outward normal encoded via facing; caller adds d*0.5!
+                        let curb_off = r.width * 0.5 + setback;
+                        lots.push((px + nx * curb_off, pz + nz * curb_off, facing, setback));
+                    }
+                }
+            }
+            rng.shuffle(&mut lots);
+            lots
+        };
+
+        // Helper: place a building cleanly on a frontage lot (pushing back by depth * 0.5 along outward normal)
+        let place_on_frontage = |city: &mut City,
+                                 rng: &mut Rng,
+                                 lots: &[(f32, f32, f32, f32)],
+                                 kind: BuildingKind,
+                                 name: String,
+                                 dist: &str,
+                                 era: u8,
+                                 w: f32,
+                                 d: f32,
+                                 fl: u8,
+                                 min_gap: f32,
+                                 note: String| -> bool {
+            for &(cx_curb, cz_curb, facing, _sb) in lots {
+                // Outward normal is opposite facing (-sin(facing), -cos(facing))
+                let bx = cx_curb - facing.sin() * (d * 0.5);
+                let bz = cz_curb - facing.cos() * (d * 0.5);
+                if try_place(city, rng, kind, name.clone(), dist, era, bx, bz, w, d, fl, facing, min_gap, note.clone()) {
+                    return true;
+                }
+            }
+            false
+        };
+
+        // 5. Additional Ward Workshops (Era 2–4) placed strictly fronting streets!
+        let inner_shop_lots = collect_frontage_lots(&city.roads, 26.0, 74.0, 10.5, 1.4, 2.6, &mut rng);
+        let outer_shop_lots = collect_frontage_lots(&city.roads, 89.0, 146.0, 11.5, 1.8, 3.6, &mut rng);
+
         let extra_workplaces = [
             (BuildingKind::Smithy, "Ironcrest Forge", "Artisan Quarter", 3),
             (BuildingKind::Smithy, "Southgate Horseshoe Works", "Outer Suburb", 4),
@@ -969,125 +1291,124 @@ impl City {
             (BuildingKind::Guardhouse, "Southbridge Watch", "River Ward", 3),
         ];
         for (kind, title, dist, era) in extra_workplaces {
-            let (r_min, r_max) = if era <= 3 { (34.0, 72.0) } else { (88.0, 136.0) };
-            for _ in 0..40 {
-                let ang = rng.range_f32(0.0, std::f32::consts::TAU);
-                let rad = rng.range_f32(r_min, r_max);
-                let x = ang.cos() * rad;
-                let z = ang.sin() * rad;
-                let facing = (-z).atan2(-x); // face inward toward center/street
-                let w = rng.range_f32(8.5, 11.5);
-                let d = rng.range_f32(7.5, 9.5);
-                let fl = if matches!(kind, BuildingKind::Smithy | BuildingKind::Carpenter) { 1 } else { 2 };
-                if try_place(
+            let w = rng.range_f32(8.5, 10.8);
+            let d = rng.range_f32(7.5, 9.2);
+            let fl = if matches!(kind, BuildingKind::Smithy | BuildingKind::Carpenter) { 1 } else { 2 };
+            let lots = if era <= 3 { &inner_shop_lots } else { &outer_shop_lots };
+            let placed = place_on_frontage(
+                &mut city,
+                &mut rng,
+                lots,
+                kind,
+                title.to_string(),
+                dist,
+                era,
+                w,
+                d,
+                fl,
+                1.8,
+                format!("Established in Era {era} fronting the streets of {dist}."),
+            );
+            if !placed {
+                // Fallback to the other ring's frontage lots if inner ward was packed
+                let alt = if era <= 3 { &outer_shop_lots } else { &inner_shop_lots };
+                place_on_frontage(
                     &mut city,
                     &mut rng,
+                    alt,
                     kind,
                     title.to_string(),
                     dist,
                     era,
-                    x,
-                    z,
                     w,
                     d,
                     fl,
-                    facing,
-                    format!("Established in Era {era} to serve the growing {dist}."),
-                ) {
-                    break;
-                }
+                    1.6,
+                    format!("Established in Era {era} fronting the streets of {dist}."),
+                );
             }
         }
 
-        // 6. Populate ~125 Residential Townhouses across Inner Walls (Era 2–3) & Outer Wards (Era 4)
+        // 6. Hybrid Era Residential Growth:
+        //    - Era 2 early homes: generous front yards (setback 2.6..4.2m, wider spacing)
+        //    - Era 3 inner-wall infill: tight street-fronting rowhouses (setback 0.85..1.35m, 1.4m alleys!)
+        //    - Era 4 suburbs: neat street-fronting homes along outer avenues, outer boulevard & radial tracks!
         let street_names = [
             "Alder Lane", "Copper Row", "Mill Walk", "Lantern Street", "Stonebridge Way",
             "Weaver's Row", "Tanner's Alley", "Hearthside Road", "Highgate Lane", "Vesper Court",
         ];
         let mut house_num = 1usize;
-        // Inner historic houses (dense, 2-3 story townhouses)
-        for _ in 0..240 {
-            if city.buildings.len() >= 76 {
+
+        // 6a. Era 2 Founding Townhouses (generous early yards)
+        let era2_yard_lots = collect_frontage_lots(&city.roads, 24.0, 52.0, 11.0, 2.6, 4.2, &mut rng);
+        for &(cx_curb, cz_curb, facing, _) in &era2_yard_lots {
+            if house_num > 18 {
                 break;
             }
-            let ang = rng.range_f32(0.0, std::f32::consts::TAU);
-            let rad = rng.range_f32(26.0, 73.0);
-            let x = ang.cos() * rad;
-            let z = ang.sin() * rad;
-            let w = rng.range_f32(6.8, 9.2);
-            let d = rng.range_f32(6.5, 8.8);
-            let fl = if rng.chance(0.7) { 2 } else { 3 };
-            let era = if rad < 48.0 { 2 } else { 3 };
-            let dist = if x > 0.0 && z > 0.0 {
-                "Market Ward"
-            } else if x < 0.0 {
-                "Artisan Quarter"
-            } else {
-                "Old Core"
-            };
+            let w = rng.range_f32(7.0, 8.8);
+            let d = rng.range_f32(6.5, 8.2);
+            let bx = cx_curb - facing.sin() * (d * 0.5);
+            let bz = cz_curb - facing.cos() * (d * 0.5);
+            let dist = if bx > 0.0 && bz > 0.0 { "Market Ward" } else if bx < 0.0 { "Artisan Quarter" } else { "Old Core" };
             let st = rng.choose(&street_names).unwrap();
-            let facing = (-z).atan2(-x) + std::f32::consts::FRAC_PI_2;
             if try_place(
-                &mut city,
-                &mut rng,
-                BuildingKind::House,
-                format!("{house_num} {st}"),
-                dist,
-                era,
-                x,
-                z,
-                w,
-                d,
-                fl,
-                facing,
-                format!("Era {era} townhouse in the {dist}."),
+                &mut city, &mut rng, BuildingKind::House, format!("{house_num} {st}"), dist, 2,
+                bx, bz, w, d, 2, facing, 2.8, format!("Early Era 2 stone townhouse set back with a front yard in {dist}."),
             ) {
                 house_num += 1;
             }
         }
 
-        // Outer Era 4 Suburbs (between inner wall and outer ring)
-        for _ in 0..320 {
+        // 6b. Era 3 Dense Inner-Wall Street-Fronting Rowhouses (hugging the curb!)
+        let era3_row_lots = collect_frontage_lots(&city.roads, 22.0, 75.0, 7.6, 0.85, 1.35, &mut rng);
+        for &(cx_curb, cz_curb, facing, _) in &era3_row_lots {
+            if city.buildings.len() >= 84 {
+                break;
+            }
+            let w = rng.range_f32(6.4, 7.8);
+            let d = rng.range_f32(6.4, 8.0);
+            let fl = if rng.chance(0.65) { 2 } else { 3 };
+            let bx = cx_curb - facing.sin() * (d * 0.5);
+            let bz = cz_curb - facing.cos() * (d * 0.5);
+            let dist = if bx > 0.0 && bz > 0.0 { "Market Ward" } else if bx < 0.0 { "Artisan Quarter" } else { "Old Core" };
+            let st = rng.choose(&street_names).unwrap();
+            if try_place(
+                &mut city, &mut rng, BuildingKind::House, format!("{house_num} {st}"), dist, 3,
+                bx, bz, w, d, fl, facing, 1.4, format!("Era 3 street-fronting rowhouse built during the walled infill of {dist}."),
+            ) {
+                house_num += 1;
+            }
+        }
+
+        // 6c. Era 4 Suburban Homes fronting the Outer Boulevard, Cross Avenues & Radial Tracks!
+        let era4_suburb_lots = collect_frontage_lots(&city.roads, 89.0, 150.0, 9.2, 1.3, 2.8, &mut rng);
+        for &(cx_curb, cz_curb, facing, _) in &era4_suburb_lots {
             if city.buildings.len() >= 145 {
                 break;
             }
-            let ang = rng.range_f32(0.0, std::f32::consts::TAU);
-            let rad = rng.range_f32(90.0, 144.0);
-            let x = ang.cos() * rad;
-            let z = ang.sin() * rad;
-            let w = rng.range_f32(6.5, 8.8);
-            let d = rng.range_f32(6.2, 8.2);
+            let w = rng.range_f32(6.6, 8.6);
+            let d = rng.range_f32(6.2, 8.0);
             let fl = if rng.chance(0.55) { 2 } else { 1 };
-            let dist = if z > 75.0 { "River Ward" } else { "Outer Suburb" };
+            let bx = cx_curb - facing.sin() * (d * 0.5);
+            let bz = cz_curb - facing.cos() * (d * 0.5);
+            let dist = if bz > 75.0 { "River Ward" } else { "Outer Suburb" };
             let st = rng.choose(&street_names).unwrap();
-            let facing = (-z).atan2(-x);
             if try_place(
-                &mut city,
-                &mut rng,
-                BuildingKind::House,
-                format!("{house_num} {st}"),
-                dist,
-                4,
-                x,
-                z,
-                w,
-                d,
-                fl,
-                facing,
-                "Built during the modern Era 4 expansion beyond the old walls.".into(),
+                &mut city, &mut rng, BuildingKind::House, format!("{house_num} {st}"), dist, 4,
+                bx, bz, w, d, fl, facing, 2.0, "Built during the modern Era 4 expansion along the outer streets.".into(),
             ) {
                 house_num += 1;
             }
         }
 
-        // 7. Outskirts: 10 Farmsteads + 2 Explorable Ancient Ruins
+        // 7. Outskirts: 10 Farmsteads (open yards along outer tracks) + 2 Explorable Ancient Ruins
         for i in 0..10 {
             for _ in 0..35 {
                 let ang = (i as f32 / 10.0) * std::f32::consts::TAU + rng.range_f32(-0.2, 0.2);
                 let rad = rng.range_f32(154.0, 192.0);
                 let x = ang.cos() * rad;
                 let z = ang.sin() * rad;
-                let facing = (-z).atan2(-x);
+                let facing = (-x).atan2(-z);
                 let farm_name = format!("{} Stead", culture.gen_surname(&mut rng));
                 if try_place(
                     &mut city,
@@ -1102,6 +1423,7 @@ impl City {
                     8.0,
                     1,
                     facing,
+                    4.5,
                     "Supplies grain, vegetables, and milk to the city markets.".into(),
                 ) {
                     break;
@@ -1109,7 +1431,6 @@ impl City {
             }
         }
 
-        // Ancient Ruins in the outskirts (adventure/investigation hook!)
         let ruin_spots = [(-162.0, -148.0, "Old Watchtower Ruin"), (166.0, -138.0, "Sunken Shrine of the First Era")];
         for (rx, rz, rname) in ruin_spots {
             try_place(
@@ -1125,11 +1446,22 @@ impl City {
                 11.0,
                 1,
                 0.4,
+                3.5,
                 format!("Weathered Era 1 stonework predating the inner walls of {}.", settle.name),
             );
         }
 
-        // 8. Scatter stylized trees in parks and outskirts (avoiding roads, buildings, river)
+        // Trim/drop any retired OldScar that ended up beneath an Era 2-4 building so scars stop cleanly outside walls!
+        city.roads.retain(|r| {
+            if !r.retired {
+                return true;
+            }
+            !city.buildings.iter().any(|b| {
+                obb_overlaps_segment(b.x, b.z, b.width, b.depth, b.facing, r.x1, r.z1, r.x2, r.z2, r.width * 0.45, 0.4)
+            })
+        });
+
+        // 8. Scatter stylized trees in parks and outskirts (strictly clear of ALL roads, buildings, river & squares!)
         for _ in 0..220 {
             let x = rng.range_f32(-205.0, 205.0);
             let z = rng.range_f32(-205.0, 205.0);
@@ -1137,10 +1469,13 @@ impl City {
             if r < 18.0 || (r > 24.0 && r < 86.0 && rng.chance(0.85)) {
                 continue;
             }
-            if x.abs() < 8.5 || z.abs() < 8.5 {
+            if city.has_river && (z - city.river_center_z(x)).abs() < 14.0 {
                 continue;
             }
-            if city.has_river && (z - city.river_center_z(x)).abs() < 14.0 {
+            let hits_road = city.roads.iter().any(|rd| {
+                !rd.retired && obb_overlaps_segment(x, z, 2.2, 2.2, 0.0, rd.x1, rd.z1, rd.x2, rd.z2, rd.width * 0.5, 1.4)
+            });
+            if hits_road {
                 continue;
             }
             let clear = city.buildings.iter().all(|b| {
@@ -1159,22 +1494,22 @@ impl City {
             }
         }
 
-        // 8b. Street Food Carts, Town Wells, and Plaza/Avenue Benches
+        // 8b. Street Food Carts, Town Wells (centered in Ward Squares!), and Plaza/Avenue Benches
         let fixture_specs: Vec<(FixtureKind, &str, f32, f32, f32)> = vec![
             (FixtureKind::FoodCart, "Plaza Stew & Pie Cart", 9.8, 9.8, -2.35),
-            (FixtureKind::FoodCart, "Market Ward Loaf & Skewer Cart", 29.0, 7.5, std::f32::consts::PI),
-            (FixtureKind::FoodCart, "Northgate Wayfarer Soup Cart", -8.5, -68.0, std::f32::consts::FRAC_PI_2),
+            (FixtureKind::FoodCart, "Market Ward Loaf & Skewer Cart", 28.0, 20.5, std::f32::consts::PI),
+            (FixtureKind::FoodCart, "Northgate Wayfarer Soup Cart", -6.5, -68.0, std::f32::consts::FRAC_PI_2),
             (FixtureKind::TownWell, "Old Core Stone Well", -10.5, -10.5, 0.0),
-            (FixtureKind::TownWell, "Artisan Quarter Well", -31.0, -5.5, 0.0),
-            (FixtureKind::TownWell, "Market Ward Well", 31.0, -5.5, 0.0),
+            (FixtureKind::TownWell, "Artisan Quarter Well", -31.0, -24.0, 0.0),
+            (FixtureKind::TownWell, "Market Ward Well", 31.0, 24.0, 0.0),
             (FixtureKind::Bench, "South Plaza Bench", 0.0, 12.2, std::f32::consts::PI),
             (FixtureKind::Bench, "East Plaza Bench", 12.2, 0.0, -std::f32::consts::FRAC_PI_2),
             (FixtureKind::Bench, "West Plaza Bench", -12.2, 0.0, std::f32::consts::FRAC_PI_2),
             (FixtureKind::Bench, "North Plaza Bench", 0.0, -12.2, 0.0),
-            (FixtureKind::Bench, "North Avenue Bench", 6.2, -32.0, -std::f32::consts::FRAC_PI_2),
-            (FixtureKind::Bench, "South Avenue Bench", -6.2, 32.0, std::f32::consts::FRAC_PI_2),
-            (FixtureKind::Bench, "East Avenue Bench", 34.0, -6.2, 0.0),
-            (FixtureKind::Bench, "West Avenue Bench", -34.0, 6.2, std::f32::consts::PI),
+            (FixtureKind::Bench, "North Avenue Bench", 5.2, -32.0, -std::f32::consts::FRAC_PI_2),
+            (FixtureKind::Bench, "South Avenue Bench", -5.2, 32.0, std::f32::consts::FRAC_PI_2),
+            (FixtureKind::Bench, "East Avenue Bench", 34.0, -5.2, 0.0),
+            (FixtureKind::Bench, "West Avenue Bench", -34.0, 5.2, std::f32::consts::PI),
         ];
         for (kind, name, fx, fz, rot_y) in fixture_specs {
             let fy = city.terrain_height(fx, fz);
@@ -1190,12 +1525,12 @@ impl City {
             });
         }
 
-        // 9. Compile Era Summary & build 2D A* street navigation grid
+        // 9. Compile Era Summary (documenting real road retirements & urban renewal!) & build 2D A* street nav grid
         city.era_summary = vec![
-            format!("Era 1 (Founding, Y{}): Stone keep, central shrine, and cardinal footpaths laid by {}.", settle.founded_year, culture.name),
-            format!("Era 2 (Guild Walls): Inner ring road, stone ramparts, market exchange, and artisan workshops."),
-            format!("Era 3 (Upheaval & Rebuilding): {} recorded rebuilds layered newer timber stories onto old stone basements.", settle.rebuild_count),
-            format!("Era 4 (Modern City, Y{}): {} enterable buildings across 5 wards, outer farms, and regional caravan trade in {}.", region.current_year, city.buildings.len(), settle.primary_export),
+            format!("Era 1 (Founding, Y{}): Stone keep, central shrine, and crooked hilltop dirt tracks laid by {} with wide early yards.", settle.founded_year, culture.name),
+            format!("Era 2 (Guild Walls): Retired {retired_tracks_count} superseded Era 1 tracks to pave the Grand Cross Boulevards, Inner Ring Road, stone ramparts, and market halls."),
+            format!("Era 3 (Urban Renewal & Infill): Carved 3 cobblestone ward squares and straight trade connectors; packed street-fronting rowhouses inside the walls ({} historical rebuilds).", settle.rebuild_count),
+            format!("Era 4 (Modern City, Y{}): Extended the Outer Boulevard & farm tracks for {} enterable street-fronting buildings trading in {}.", region.current_year, city.buildings.len(), settle.primary_export),
         ];
         city.nav = CityNavGrid::build(&city);
 
@@ -1267,9 +1602,22 @@ impl City {
             o.push_kv("z2", f32_round(r.z2, 10.0));
             o.push_kv("w", f32_round(r.width, 10.0));
             o.push_kv("paved", Json::Bool(r.paved));
+            o.push_kv("era", Json::Int(r.era_built as i64));
+            o.push_kv("surface", Json::str(r.surface.as_str()));
+            o.push_kv("retired", Json::Bool(r.retired));
             o
         }).collect();
         root.push_kv("roads", Json::arr(roads_j));
+
+        let sq_j = self.squares.iter().map(|sq| {
+            let mut o = Json::obj();
+            o.push_kv("x", f32_round(sq.x, 10.0));
+            o.push_kv("z", f32_round(sq.z, 10.0));
+            o.push_kv("r", f32_round(sq.radius, 10.0));
+            o.push_kv("name", Json::str(&sq.name));
+            o
+        }).collect();
+        root.push_kv("squares", Json::arr(sq_j));
 
         let walls_j = self.walls.iter().map(|w| {
             let mut o = Json::obj();
@@ -1600,5 +1948,55 @@ mod tests {
         for &(px, pz) in path.as_ref().unwrap() {
             assert!(city.nav.is_world_walkable(px, pz), "A* waypoint ({px},{pz}) landed in blocked cell");
         }
+
+        // Strict Zero-Overlap Invariant: NO building footprint may overlap ANY active road segment!
+        for b in &city.buildings {
+            let c = b.facing.cos();
+            let s = b.facing.sin();
+            for r in &city.roads {
+                if r.retired {
+                    continue;
+                }
+                let to_local = |wx: f32, wz: f32| -> (f32, f32) {
+                    let dx = wx - b.x;
+                    let dz = wz - b.z;
+                    (dx * c - dz * s, dx * s + dz * c)
+                };
+                let (ax, az) = to_local(r.x1, r.z1);
+                let (bx, bz) = to_local(r.x2, r.z2);
+                let hw = b.width * 0.5 + r.width * 0.5;
+                let hd = b.depth * 0.5 + r.width * 0.5;
+                let dx = bx - ax;
+                let dz = bz - az;
+                let mut t0 = 0.0f32;
+                let mut t1 = 1.0f32;
+                let clip = |p: f32, q: f32, t0: &mut f32, t1: &mut f32| -> bool {
+                    if p.abs() < 1e-6 { return q >= 0.0; }
+                    let ratio = q / p;
+                    if p < 0.0 {
+                        if ratio > *t1 { return false; }
+                        if ratio > *t0 { *t0 = ratio; }
+                    } else {
+                        if ratio < *t0 { return false; }
+                        if ratio < *t1 { *t1 = ratio; }
+                    }
+                    true
+                };
+                let overlaps = clip(-dx, ax + hw, &mut t0, &mut t1)
+                    && clip(dx, hw - ax, &mut t0, &mut t1)
+                    && clip(-dz, az + hd, &mut t0, &mut t1)
+                    && clip(dz, hd - az, &mut t0, &mut t1)
+                    && t0 <= t1;
+                assert!(
+                    !overlaps,
+                    "Building '{}' (Era {}) at ({:.1},{:.1}) overlaps active {} road ({:.1},{:.1})->({:.1},{:.1})!",
+                    b.name, b.era_built, b.x, b.z, r.surface.as_str(), r.x1, r.z1, r.x2, r.z2
+                );
+            }
+        }
+        assert!(city.roads.iter().any(|r| r.surface == RoadSurface::Boulevard), "Expected Grand Boulevards");
+        assert!(city.roads.iter().any(|r| r.surface == RoadSurface::WardLane), "Expected Medieval Ward Lanes");
+        assert!(city.roads.iter().any(|r| r.surface == RoadSurface::DirtTrack), "Expected Dirt Suburb/Farm Tracks");
+        assert!(city.squares.len() >= 3, "Expected cobblestone ward squares");
     }
 }

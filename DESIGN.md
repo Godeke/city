@@ -57,10 +57,11 @@ All stages are strictly deterministic from a 64-bit world seed (`SplitMix64` / `
 ### Stage 3 — City Era Materialization (Playable 3D City)
 - **Playable Footprint**: ~1–2 km² walkable area (~640m × 640m core + outskirts/docks/farms/nearby ruins) built from the flagship city's regional terrain, river/coast, and resource profile.
 - **Era-Layered Urban Growth**:
-  1. *Founding Era (Antiquity)*: Defensive core/citadel/shrine, river ford/dock, organic footpaths, stone foundations.
-  2. *Expansion Era (Early Medieval)*: Market square, inner stone wall, guild quarters (smiths, bakers, weavers, masons), timber-framed houses.
-  3. *Upheaval & Rebuilding*: Historical fires, sieges, or regime changes from Stage 2 leave scarred districts, repurposed ruins, monuments, and older stone basements under newer structures.
-  4. *Modern Era (Late Medieval / Renaissance)*: Outer suburbs, civic archive/library, taverns, stone plazas, harbor warehouses, paved boulevards, and surrounding farms.
+  1. *Founding Era (Antiquity)*: Organic crooked dirt trade tracks converging on the central hilltop plaza & river ford, defensive Keep, and earliest core structures set back with generous yards (`2.5–5m`).
+  2. *Expansion Era (Early Medieval)*: Stone ramparts & 4 cardinal gates, paved grand avenues, polygonal Inner Ring road and ward side-streets, retiring/rerouting superseded Era 1 dirt tracks; Era 2 guild halls, shops & townhouses front the street with modest yards.
+  3. *Upheaval, Urban Renewal & Dense Infill*: Straighter paved trade connectors and small cobblestone ward squares cut across recovering districts, retiring obsolete lanes into narrow dead-end alleys or faint mossy old-road scars (logged in City Era Summary & Grand Archive); Era 3 infill packs street-fronting rowhouses and shops tightly along inner-wall curbs (`0.8–1.4m` setback).
+  4. *Modern Era (Late Medieval / Renaissance)*: Outer Suburb Boulevard and radial farmstead tracks outside the gates, with Era 4 workshops and homes aligned strictly to road frontages and open yards on outer farmsteads.
+- **Zero-Overlap Street-Fronting Invariant & Four Road Surfaces**: Every parcel is sampled along active road edges so doors and hanging trade signs face straight onto streets, guarded by exact OBB-vs-road-segment clearance. Roads render in four visually distinct 3D surfaces: Grand Paved Boulevards (dark dressed cobblestone with stone curbs), Medieval Ward Lanes (lighter weathered flagstone), Dirt Suburb/Farm Tracks, and Retired Old-Road Scars (faint broken mossy cobble).
 - **Deterministic Enterable Interiors**: Every building generates interior floor plans (ground floor shop/hall/kitchen, upper living rooms, stairs, doors, workstations, beds, hearths, bookshelves) deterministically from its lot geometry, historical era, and current occupation, streamed by proximity to clients.
 - **Regional Links**: Neighboring cities from Stage 2 remain active off-map as origins for caravans, ships, migrants, trade goods, and news.
 
