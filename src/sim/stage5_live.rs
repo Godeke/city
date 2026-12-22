@@ -624,6 +624,110 @@ impl LiveWorld {
         self.agents[idx].stuck_timer = 0.0;
     }
 
+    /// Route an NPC cleanly through the front door into a building's interior counter/table drop-off point.
+    fn route_to_building_counter(&mut self, idx: usize, bid: usize, city: &City, citizen_name: &str) {
+        let cid = self.agents[idx].citizen_id;
+        let (wx, wz, fyaw) = city.buildings[bid].dropoff_point(cid);
+        self.agents[idx].target_building = Some(bid);
+        // Visitor slot >= 200 tracks indoor occupancy behind closed doors without occupying craft workstations (<100)
+        self.agents[idx].station_idx = Some(200 + (cid % 50));
+        self.agents[idx].target_yaw = Some(fyaw);
+        self.assign_route(idx, wx, wz, Some(bid), city, citizen_name);
+    }
+
+    /// After an indoor pickup, drop-off, purchase, or courier handoff, roll to chat with an indoor worker or resident!
+    fn try_start_indoor_chat(&mut self, idx: usize, bid: usize, city: &City, society: &mut Society) -> bool {
+        if self.agents[idx].chat_cooldown > 0.0 {
+            return false;
+        }
+        if !city.buildings[bid].contains_world(self.agents[idx].x, self.agents[idx].z) {
+            return false;
+        }
+        let cid_i = self.agents[idx].citizen_id;
+        let partner_idx = self.agents.iter().enumerate().find_map(|(j, other)| {
+            if j == idx
+                || other.inside_building != Some(bid)
+                || other.activity == Activity::Sleeping
+                || other.activity == Activity::Chatting
+            {
+                return None;
+            }
+            let cid_j = other.citizen_id;
+            if society.citizens[cid_i].rivals.contains(&cid_j) {
+                return None;
+            }
+            Some(j)
+        });
+
+        let Some(j) = partner_idx else {
+            return false;
+        };
+        let cid_j = self.agents[j].citizen_id;
+        let rel = social_connection(&society.citizens[cid_i], &society.citizens[cid_j]);
+        let prob = if rel.is_some() { 0.65 } else { 0.35 };
+        if !self.rng.chance(prob) {
+            return false;
+        }
+
+        let dur = self.rng.range_f32(5.0, 9.0);
+        let bname = city.buildings[bid].name.clone();
+        let name_i = society.citizens[cid_i].full_name();
+        let name_j = society.citizens[cid_j].full_name();
+        let dx = self.agents[j].x - self.agents[idx].x;
+        let dz = self.agents[j].z - self.agents[idx].z;
+        let yaw_ij = dx.atan2(dz);
+        let yaw_ji = (-dx).atan2(-dz);
+
+        self.agents[idx].activity = Activity::Chatting;
+        self.agents[idx].target_building = Some(bid);
+        self.agents[idx].station_idx = Some(200 + (cid_i % 50));
+        self.agents[idx].path.clear();
+        self.agents[idx].target_x = self.agents[idx].x;
+        self.agents[idx].target_z = self.agents[idx].z;
+        self.agents[idx].target_yaw = Some(yaw_ij);
+        self.agents[idx].yaw = yaw_ij;
+        self.agents[idx].station_timer = dur;
+        self.agents[idx].chat_partner = Some(cid_j);
+        self.agents[idx].task_label = match rel {
+            Some(r) => format!("Chatting with {name_j} ({r}) at {bname}"),
+            None => format!("Chatting with {name_j} at {bname}"),
+        };
+        self.agents[idx].mood = (self.agents[idx].mood + 5.0).min(100.0);
+
+        // Partner turns to face the visitor & shares a quick word while staying in the building
+        self.agents[j].yaw = yaw_ji;
+        self.agents[j].target_yaw = Some(yaw_ji);
+        self.agents[j].mood = (self.agents[j].mood + 4.0).min(100.0);
+        self.agents[j].task_label = format!("Chatting with {name_i} at {bname}");
+
+        // Spread a real rumor/distant-land fact across the supply chain!
+        if let Some(fact) = society.citizens[cid_i]
+            .facts
+            .iter()
+            .find(|f| f.category == "rumor" || f.category == "distant")
+            .cloned()
+        {
+            let already = society.citizens[cid_j]
+                .facts
+                .iter()
+                .any(|f| f.subject == fact.subject && f.category == fact.category);
+            if !already && society.citizens[cid_j].facts.len() < 12 {
+                let fid = society.next_fact_id;
+                society.next_fact_id += 1;
+                let teller = society.citizens[cid_i].given_name.clone();
+                society.citizens[cid_j].facts.push(KnownFact {
+                    id: fid,
+                    category: fact.category,
+                    subject: fact.subject,
+                    text: format!("{teller} mentioned at {bname}: {}", fact.text),
+                    source: "rumor".into(),
+                    confidence: fact.confidence.saturating_sub(8).max(40),
+                });
+            }
+        }
+        true
+    }
+
     pub fn nav_log_json(&self) -> Json {
         let mut o = Json::obj();
         o.push_kv("total_blocked_events", Json::Int(self.total_blocked_events as i64));
@@ -802,7 +906,7 @@ impl LiveWorld {
             let (desired_act, desired_bldg): (Activity, Option<usize>) = if active_haul {
                 (Activity::Hauling, self.agents[idx].target_building)
             } else if active_chat && !is_night && !is_family_dinner_time {
-                (Activity::Chatting, None)
+                (Activity::Chatting, self.agents[idx].target_building)
             } else if prof == Profession::Guard {
                 let night_watch = cid % 2 == 0;
                 if night_watch {
@@ -894,10 +998,21 @@ impl LiveWorld {
             };
 
             // Transition to new activity / destination cleanly
+            // Keep active indoor visitor trips (courier drop-offs, tavern lunches, water bucket return) intact until arrival!
+            let is_active_visitor = self.agents[idx].station_idx.map(|s| s >= 200).unwrap_or(false)
+                && self.agents[idx].activity == desired_act
+                && !is_night
+                && !is_family_dinner_time;
+            let effective_desired_bldg = if is_active_visitor {
+                self.agents[idx].target_building
+            } else {
+                desired_bldg
+            };
+
             if !active_haul
                 && !(active_chat && desired_act == Activity::Chatting)
                 && (self.agents[idx].activity != desired_act
-                    || self.agents[idx].target_building != desired_bldg)
+                    || self.agents[idx].target_building != effective_desired_bldg)
             {
                 self.agents[idx].chat_partner = None;
                 // Pack lunch into satchel when heading out from home in the morning!
@@ -976,10 +1091,9 @@ impl LiveWorld {
                         } else if !taverns.is_empty() {
                             let tid = taverns[cid % taverns.len()];
                             let tb_b = &city.buildings[tid];
-                            self.agents[idx].target_building = Some(tid);
-                            self.agents[idx].task_label = format!("Buying lunch at {}", tb_b.name);
-                            self.agents[idx].station_timer = 6.5;
-                            self.assign_route(idx, tb_b.door_x, tb_b.door_z, None, city, &citizen_name);
+                            self.agents[idx].task_label = format!("Eating lunch inside {}", tb_b.name);
+                            self.agents[idx].station_timer = 6.0;
+                            self.route_to_building_counter(idx, tid, city, &citizen_name);
                         }
                     }
                     Activity::Working if cart_vendor_fid.is_some() => {
@@ -1024,9 +1138,9 @@ impl LiveWorld {
                     Activity::MarketShopping => {
                         if let Some(bid) = desired_bldg {
                             let b = &city.buildings[bid];
-                            self.agents[idx].task_label = format!("Shopping for household provisions at {}", b.name);
-                            self.agents[idx].station_timer = 5.0;
-                            self.assign_route(idx, b.door_x, b.door_z, None, city, &citizen_name);
+                            self.agents[idx].task_label = format!("Buying provisions inside {}", b.name);
+                            self.agents[idx].station_timer = 2.5;
+                            self.route_to_building_counter(idx, bid, city, &citizen_name);
                         }
                     }
                     Activity::Working | Activity::TavernSocializing | Activity::Schooling => {
@@ -1050,19 +1164,22 @@ impl LiveWorld {
                                 self.agents[idx].station_timer = self.rng.range_f32(7.0, 14.0);
                                 self.assign_route(idx, wx, wz, Some(bid), city, &citizen_name);
                             } else if desired_act == Activity::Working {
-                                // Overflow worker: dispatch a real physical haul OR a building-to-building courier errand (never idle in a field!)
+                                // Overflow worker: dispatch a real indoor-to-indoor haul OR indoor courier delivery!
                                 if let Some(order) = self.economy.find_hauling_order(city) {
-                                    let src_b = &city.buildings[order.source_building];
+                                    let src_id = order.source_building;
+                                    let src_name = city.buildings[src_id].name.clone();
                                     self.agents[idx].activity = Activity::Hauling;
-                                    self.agents[idx].task_label = format!("Fetching {} from {}", order.good, src_b.name);
+                                    self.agents[idx].task_label = format!("Picking up {} inside {}", order.good, src_name);
+                                    self.agents[idx].station_timer = 1.4;
                                     self.agents[idx].haul = Some(order);
-                                    self.assign_route(idx, src_b.door_x, src_b.door_z, None, city, &citizen_name);
+                                    self.route_to_building_counter(idx, src_id, city, &citizen_name);
                                 } else {
-                                    let dest_b = pick_errand_building(city, bid, &mut self.rng);
+                                    let dest_id = pick_errand_building(city, bid, &mut self.rng).id;
+                                    let dest_name = city.buildings[dest_id].name.clone();
                                     self.agents[idx].carried_item = Some("basket".into());
-                                    self.agents[idx].task_label = format!("Delivering order to {}", dest_b.name);
-                                    self.agents[idx].station_timer = self.rng.range_f32(1.5, 2.8);
-                                    self.assign_route(idx, dest_b.door_x, dest_b.door_z, None, city, &citizen_name);
+                                    self.agents[idx].task_label = format!("Delivering order to {}", dest_name);
+                                    self.agents[idx].station_timer = self.rng.range_f32(1.6, 2.8);
+                                    self.route_to_building_counter(idx, dest_id, city, &citizen_name);
                                 }
                             } else {
                                 let (gx, gz) = pick_walkable_outdoor_spot(city, &mut self.rng, 16.0, 72.0);
@@ -1154,45 +1271,60 @@ impl LiveWorld {
 
                 match self.agents[idx].activity {
                     Activity::Hauling => {
-                        if let Some(mut order) = self.agents[idx].haul.take() {
-                            if !order.picked_up {
-                                // Leg 1 complete: pick up real stock from source building!
-                                let taken = self.economy.building_stocks[order.source_building].take(&order.good, order.qty);
-                                if taken > 0 {
-                                    order.qty = taken;
-                                    order.picked_up = true;
-                                    let prop = good_def(&order.good).map(|d| d.carry_prop).unwrap_or("crate");
-                                    self.agents[idx].carried_item = Some(prop.to_string());
-                                    if let Some(dbid) = order.dest_building {
-                                        let db = &city.buildings[dbid];
-                                        self.agents[idx].task_label = format!("Delivering {} to {}", order.good, db.name);
-                                        self.agents[idx].haul = Some(order);
-                                        self.assign_route(idx, db.door_x, db.door_z, None, city, &citizen_name);
-                                    } else if let Some(cfid) = order.dest_cart {
-                                        let cf = &city.fixtures[cfid];
-                                        self.agents[idx].task_label = format!("Restocking {}", cf.name);
-                                        self.agents[idx].haul = Some(order);
-                                        self.assign_route(idx, cf.x + cf.rot_y.sin() * 1.3, cf.z + cf.rot_y.cos() * 1.3, None, city, &citizen_name);
+                        if self.agents[idx].station_timer <= 0.0 {
+                            if let Some(mut order) = self.agents[idx].haul.take() {
+                                if !order.picked_up {
+                                    // Leg 1 complete inside source building: load real stock from stockroom counter!
+                                    let taken = self.economy.building_stocks[order.source_building].take(&order.good, order.qty);
+                                    if taken > 0 {
+                                        order.qty = taken;
+                                        order.picked_up = true;
+                                        let prop = good_def(&order.good).map(|d| d.carry_prop).unwrap_or("crate");
+                                        self.agents[idx].carried_item = Some(prop.to_string());
+                                        if let Some(dbid) = order.dest_building {
+                                            let db_name = city.buildings[dbid].name.clone();
+                                            self.agents[idx].task_label = format!("Delivering {} to {}", order.good, db_name);
+                                            self.agents[idx].station_timer = 1.6;
+                                            self.agents[idx].haul = Some(order);
+                                            self.route_to_building_counter(idx, dbid, city, &citizen_name);
+                                        } else if let Some(cfid) = order.dest_cart {
+                                            let cf = &city.fixtures[cfid];
+                                            self.agents[idx].target_building = None;
+                                            self.agents[idx].station_idx = None;
+                                            self.agents[idx].task_label = format!("Restocking {}", cf.name);
+                                            self.agents[idx].station_timer = 1.6;
+                                            self.agents[idx].haul = Some(order);
+                                            self.assign_route(idx, cf.x + cf.rot_y.sin() * 1.3, cf.z + cf.rot_y.cos() * 1.3, None, city, &citizen_name);
+                                        }
+                                    } else {
+                                        self.agents[idx].carried_item = None;
+                                        self.agents[idx].station_idx = None;
+                                        self.agents[idx].activity = Activity::Strolling;
                                     }
                                 } else {
-                                    // Source ran dry before pickup
+                                    // Leg 2 complete inside destination counter/table: deposit real stock & roll for indoor chat!
+                                    if let Some(dbid) = order.dest_building {
+                                        self.economy.building_stocks[dbid].add(&order.good, order.qty);
+                                    } else if let Some(cfid) = order.dest_cart {
+                                        if let Some(cs) = self.economy.cart_stocks.get_mut(&cfid) {
+                                            cs.add(&order.good, order.qty);
+                                        }
+                                    }
+                                    self.economy.total_deliveries += 1;
+                                    society.citizens[cid].coin += 2;
                                     self.agents[idx].carried_item = None;
-                                    self.agents[idx].activity = Activity::Strolling;
-                                }
-                            } else {
-                                // Leg 2 complete: deposit real stock into destination shop, cart, or home pantry!
-                                if let Some(dbid) = order.dest_building {
-                                    self.economy.building_stocks[dbid].add(&order.good, order.qty);
-                                } else if let Some(cfid) = order.dest_cart {
-                                    if let Some(cs) = self.economy.cart_stocks.get_mut(&cfid) {
-                                        cs.add(&order.good, order.qty);
+
+                                    let chatted = if let Some(dbid) = order.dest_building {
+                                        self.try_start_indoor_chat(idx, dbid, city, society)
+                                    } else {
+                                        false
+                                    };
+                                    if !chatted {
+                                        self.agents[idx].station_idx = None;
+                                        self.agents[idx].activity = Activity::Strolling;
+                                        self.agents[idx].station_timer = 1.5;
                                     }
                                 }
-                                self.economy.total_deliveries += 1;
-                                society.citizens[cid].coin += 2;
-                                self.agents[idx].carried_item = None;
-                                self.agents[idx].activity = Activity::Strolling;
-                                self.agents[idx].station_timer = 1.5;
                             }
                         }
                     }
@@ -1238,6 +1370,11 @@ impl LiveWorld {
                             }
                             self.agents[idx].ate_lunch_day = cur_day;
                             self.agents[idx].carried_item = None;
+                            if let Some(tid) = self.agents[idx].target_building {
+                                if !self.try_start_indoor_chat(idx, tid, city, society) {
+                                    self.agents[idx].station_idx = None;
+                                }
+                            }
                         }
                     }
                     Activity::FamilyDinner => {
@@ -1276,7 +1413,6 @@ impl LiveWorld {
                                     let prop = good_def(want).map(|d| d.carry_prop).unwrap_or("basket");
                                     self.agents[idx].carried_item = Some(prop.to_string());
                                     let hname = city.buildings[home_id].name.clone();
-                                    let home_b = &city.buildings[home_id];
                                     self.agents[idx].haul = Some(HaulOrder {
                                         good: want.to_string(),
                                         qty: taken,
@@ -1287,7 +1423,8 @@ impl LiveWorld {
                                     });
                                     self.agents[idx].activity = Activity::Hauling;
                                     self.agents[idx].task_label = format!("Carrying {want} home to {hname}");
-                                    self.assign_route(idx, home_b.door_x, home_b.door_z, None, city, &citizen_name);
+                                    self.agents[idx].station_timer = 1.6;
+                                    self.route_to_building_counter(idx, home_id, city, &citizen_name);
                                 } else {
                                     let sname = city.buildings[shop_id].name.clone();
                                     self.economy.record_shortage(format!("{sname} was out of {want} for shoppers."));
@@ -1301,11 +1438,11 @@ impl LiveWorld {
                             self.agents[idx].well_visit_day = cur_day;
                             self.agents[idx].mood = (self.agents[idx].mood + 4.0).min(100.0);
                             self.agents[idx].carried_item = Some("water_bucket".into());
-                            let home_b = &city.buildings[home_id];
-                            self.agents[idx].task_label = format!("Carrying fresh water to {}", home_b.name);
+                            let hname = city.buildings[home_id].name.clone();
+                            self.agents[idx].task_label = format!("Carrying fresh water into {hname}");
                             self.agents[idx].activity = Activity::Strolling;
-                            self.agents[idx].station_timer = 5.0;
-                            self.assign_route(idx, home_b.door_x, home_b.door_z, None, city, &citizen_name);
+                            self.agents[idx].station_timer = 2.5;
+                            self.route_to_building_counter(idx, home_id, city, &citizen_name);
                         }
                     }
                     Activity::Sleeping => {
@@ -1317,39 +1454,46 @@ impl LiveWorld {
                     Activity::Working => {
                         if self.agents[idx].station_timer <= 0.0 {
                             if let Some(bid) = self.agents[idx].target_building {
-                                if self.agents[idx].station_idx.is_none() {
-                                    // Outdoor errand courier finished brief handoff at building door -> immediately take a free station, real haul, or next building errand!
-                                    let b = &city.buildings[bid];
-                                    let free_s = (0..b.workstations.len()).find(|&si| {
-                                        !self.agents.iter().enumerate().any(|(j, other)| {
-                                            j != idx && other.target_building == Some(bid) && other.station_idx == Some(si)
-                                        })
-                                    });
-                                    if let Some(sidx) = free_s {
-                                        let st = &b.workstations[sidx];
-                                        let (wx, wz) = b.local_to_world(st.lx, st.lz);
-                                        self.agents[idx].carried_item = None;
-                                        self.agents[idx].station_idx = Some(sidx);
-                                        self.agents[idx].target_yaw = Some(b.facing + st.face_yaw);
-                                        self.agents[idx].task_label = st.label.clone();
-                                        self.agents[idx].station_timer = self.rng.range_f32(8.0, 14.0);
-                                        self.assign_route(idx, wx, wz, Some(bid), city, &citizen_name);
-                                    } else if let Some(order) = self.economy.find_hauling_order(city) {
-                                        let src_b = &city.buildings[order.source_building];
-                                        self.agents[idx].carried_item = None;
-                                        self.agents[idx].activity = Activity::Hauling;
-                                        self.agents[idx].task_label = format!("Fetching {} from {}", order.good, src_b.name);
-                                        self.agents[idx].haul = Some(order);
-                                        self.assign_route(idx, src_b.door_x, src_b.door_z, None, city, &citizen_name);
-                                    } else {
-                                        let dest_b = pick_errand_building(city, bid, &mut self.rng);
-                                        self.agents[idx].carried_item = Some("basket".into());
-                                        self.agents[idx].task_label = format!("Delivering order to {}", dest_b.name);
-                                        self.agents[idx].station_timer = self.rng.range_f32(1.5, 2.8);
-                                        self.assign_route(idx, dest_b.door_x, dest_b.door_z, None, city, &citizen_name);
+                                let is_visitor_courier = self.agents[idx].station_idx.map(|s| s >= 200).unwrap_or(true);
+                                if is_visitor_courier {
+                                    // Courier finished dropping off order at partner building's interior counter -> roll for indoor chat, else next task!
+                                    self.agents[idx].carried_item = None;
+                                    if !self.try_start_indoor_chat(idx, bid, city, society) {
+                                        let my_work = work_id.unwrap_or(bid);
+                                        let wb = &city.buildings[my_work];
+                                        let free_s = (0..wb.workstations.len()).find(|&si| {
+                                            !self.agents.iter().enumerate().any(|(j, other)| {
+                                                j != idx && other.target_building == Some(my_work) && other.station_idx == Some(si)
+                                            })
+                                        });
+                                        if let Some(sidx) = free_s {
+                                            let st = &wb.workstations[sidx];
+                                            let (wx, wz) = wb.local_to_world(st.lx, st.lz);
+                                            self.agents[idx].target_building = Some(my_work);
+                                            self.agents[idx].station_idx = Some(sidx);
+                                            self.agents[idx].target_yaw = Some(wb.facing + st.face_yaw);
+                                            self.agents[idx].task_label = st.label.clone();
+                                            self.agents[idx].station_timer = self.rng.range_f32(8.0, 14.0);
+                                            self.assign_route(idx, wx, wz, Some(my_work), city, &citizen_name);
+                                        } else if let Some(order) = self.economy.find_hauling_order(city) {
+                                            let src_id = order.source_building;
+                                            let src_name = city.buildings[src_id].name.clone();
+                                            self.agents[idx].activity = Activity::Hauling;
+                                            self.agents[idx].task_label = format!("Picking up {} inside {}", order.good, src_name);
+                                            self.agents[idx].station_timer = 1.4;
+                                            self.agents[idx].haul = Some(order);
+                                            self.route_to_building_counter(idx, src_id, city, &citizen_name);
+                                        } else {
+                                            let dest_id = pick_errand_building(city, bid, &mut self.rng).id;
+                                            let dest_name = city.buildings[dest_id].name.clone();
+                                            self.agents[idx].carried_item = Some("basket".into());
+                                            self.agents[idx].task_label = format!("Delivering order to {}", dest_name);
+                                            self.agents[idx].station_timer = self.rng.range_f32(1.6, 2.8);
+                                            self.route_to_building_counter(idx, dest_id, city, &citizen_name);
+                                        }
                                     }
                                 } else {
-                                    // Indoor worker at a real workstation -> execute crafting recipe & rotate stations!
+                                    // Indoor worker at a real craft workstation -> execute crafting recipe & rotate stations!
                                     self.agents[idx].station_timer = self.rng.range_f32(8.0, 15.0);
                                     let bkind = city.buildings[bid].kind;
                                     let bname = city.buildings[bid].name.clone();
@@ -1381,10 +1525,10 @@ impl LiveWorld {
                                         Err(missing) => {
                                             self.economy.record_shortage(format!("{bname} ran low on {missing}."));
                                             if let Some(src) = self.economy.find_source_building(city, missing, 4, Some(bid)) {
-                                                let src_b = &city.buildings[src];
-                                                self.agents[idx].station_idx = None;
+                                                let src_name = city.buildings[src].name.clone();
                                                 self.agents[idx].activity = Activity::Hauling;
-                                                self.agents[idx].task_label = format!("Fetching {missing} from {}", src_b.name);
+                                                self.agents[idx].task_label = format!("Picking up {missing} inside {src_name}");
+                                                self.agents[idx].station_timer = 1.4;
                                                 self.agents[idx].haul = Some(HaulOrder {
                                                     good: missing.to_string(),
                                                     qty: 5,
@@ -1393,7 +1537,7 @@ impl LiveWorld {
                                                     dest_cart: None,
                                                     picked_up: false,
                                                 });
-                                                self.assign_route(idx, src_b.door_x, src_b.door_z, None, city, &citizen_name);
+                                                self.route_to_building_counter(idx, src, city, &citizen_name);
                                             } else {
                                                 self.agents[idx].task_label = format!("Waiting for {missing} at {bname}");
                                                 self.agents[idx].mood = (self.agents[idx].mood - 4.0).max(20.0);
@@ -1407,8 +1551,24 @@ impl LiveWorld {
                     Activity::Chatting => {
                         self.agents[idx].mood = (self.agents[idx].mood + dt_game_min * 0.25).min(100.0);
                         if self.agents[idx].station_timer <= 0.0 {
-                            self.agents[idx].chat_partner = None;
+                            if let Some(pid) = self.agents[idx].chat_partner.take() {
+                                if let Some(pj) = self.agents.iter().position(|a| a.citizen_id == pid) {
+                                    if self.agents[pj].activity != Activity::Chatting
+                                        && self.agents[pj].task_label.starts_with("Chatting with ")
+                                    {
+                                        if let (Some(pb), Some(ps)) = (self.agents[pj].target_building, self.agents[pj].station_idx) {
+                                            if let Some(st) = city.buildings.get(pb).and_then(|b| b.workstations.get(ps)) {
+                                                self.agents[pj].task_label = st.label.clone();
+                                            } else {
+                                                self.agents[pj].task_label = self.agents[pj].activity.as_str().to_string();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             self.agents[idx].chat_cooldown = self.rng.range_f32(35.0, 65.0);
+                            self.agents[idx].station_idx = None;
+                            self.agents[idx].target_building = None;
                             self.agents[idx].activity = Activity::Strolling;
                             self.agents[idx].task_label = Activity::Strolling.as_str().to_string();
                             let (gx, gz) = pick_walkable_outdoor_spot(city, &mut self.rng, 10.0, 66.0);
@@ -1463,16 +1623,30 @@ impl LiveWorld {
                     Activity::Strolling => {
                         if self.agents[idx].station_timer <= 0.0 {
                             self.agents[idx].carried_item = None;
-                            self.agents[idx].task_label = if is_night {
-                                "Taking a quiet night stroll".into()
-                            } else if prof == Profession::Child {
-                                "Playing in the ward plaza".into()
+                            let prev_indoor = if self.agents[idx].station_idx.map(|s| s >= 200).unwrap_or(false) {
+                                self.agents[idx].target_building
                             } else {
-                                Activity::Strolling.as_str().to_string()
+                                None
                             };
-                            let (gx, gz) = pick_walkable_outdoor_spot(city, &mut self.rng, 10.0, 66.0);
-                            self.agents[idx].station_timer = self.rng.range_f32(2.5, 5.5);
-                            self.assign_route(idx, gx, gz, None, city, &citizen_name);
+                            let chatted = if let Some(bid) = prev_indoor {
+                                self.try_start_indoor_chat(idx, bid, city, society)
+                            } else {
+                                false
+                            };
+                            if !chatted {
+                                self.agents[idx].station_idx = None;
+                                self.agents[idx].target_building = None;
+                                self.agents[idx].task_label = if is_night {
+                                    "Taking a quiet night stroll".into()
+                                } else if prof == Profession::Child {
+                                    "Playing in the ward plaza".into()
+                                } else {
+                                    Activity::Strolling.as_str().to_string()
+                                };
+                                let (gx, gz) = pick_walkable_outdoor_spot(city, &mut self.rng, 10.0, 66.0);
+                                self.agents[idx].station_timer = self.rng.range_f32(2.5, 5.5);
+                                self.assign_route(idx, gx, gz, None, city, &citizen_name);
+                            }
                         }
                     }
                     _ => {}
@@ -2169,12 +2343,17 @@ mod tests {
         }
         for b in &city.buildings {
             if b.kind.is_workplace() && !b.kind.is_residence() {
-                let indoor = live.agents.iter().filter(|a| a.inside_building == Some(b.id)).count();
+                // Count assigned craft workers (station_idx < 100); transient delivery/shopping visitors use slots >= 200
+                let craft_workers = live
+                    .agents
+                    .iter()
+                    .filter(|a| a.inside_building == Some(b.id) && a.station_idx.map(|s| s < 100).unwrap_or(false))
+                    .count();
                 assert!(
-                    indoor <= b.workstations.len().max(1),
-                    "workplace {} overcrowded: {} workers for {} stations",
+                    craft_workers <= b.workstations.len().max(1),
+                    "workplace {} overcrowded: {} craft workers for {} stations",
                     b.name,
-                    indoor,
+                    craft_workers,
                     b.workstations.len()
                 );
             }
@@ -2264,10 +2443,17 @@ mod tests {
 
         live.add_player(1, "SocialObserver".into(), &city);
         let mut saw_chat = false;
-        for _ in 0..80 {
+        let mut saw_indoor_delivery = false;
+        for _ in 0..100 {
             live.tick(0.5, &city, &region, &mut society);
             if live.agents.iter().any(|a| a.activity == Activity::Chatting) {
                 saw_chat = true;
+            }
+            if live.agents.iter().any(|a| {
+                a.inside_building.is_some()
+                    && matches!(a.activity, Activity::Hauling | Activity::MarketShopping | Activity::Chatting)
+            }) {
+                saw_indoor_delivery = true;
             }
         }
         // Zero outdoor Working/errand citizens should be frozen with an empty path and >3.5s idle timer
@@ -2283,6 +2469,7 @@ mod tests {
             })
             .count();
         assert_eq!(stuck_errands, 0, "found {stuck_errands} outdoor errand workers standing idle!");
-        assert!(saw_chat, "expected socially connected citizens to stop and chat face-to-face on the street");
+        assert!(saw_chat, "expected citizens to stop and chat face-to-face");
+        assert!(saw_indoor_delivery, "expected carriers/shoppers to physically enter buildings for indoor handoffs");
     }
 }

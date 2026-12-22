@@ -455,6 +455,17 @@ impl Building {
         let lz = dx * s + dz * c;
         lx.abs() < self.width * 0.48 && lz.abs() < self.depth * 0.48
     }
+
+    /// Clean interior counter/table drop-off & pickup standing point (world x, z, yaw facing inward).
+    pub fn dropoff_point(&self, salt: usize) -> (f32, f32, f32) {
+        let max_lx = (self.width * 0.5 - 1.35).max(0.5);
+        let offset_x = (((salt % 5) as f32) - 2.0) * 0.35;
+        let lx = offset_x.clamp(-max_lx, max_lx);
+        // Stand comfortably inside the room near the front counter / dining table clear of doorway leaf
+        let lz = (self.depth * 0.5 - 2.2).clamp(-self.depth * 0.25, self.depth * 0.35);
+        let (wx, wz) = self.local_to_world(lx, lz);
+        (wx, wz, self.facing + std::f32::consts::PI)
+    }
 }
 
 #[derive(Clone, Debug)]
