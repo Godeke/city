@@ -29,11 +29,22 @@ export class DialogueUI {
       ['rumors', 'Local Rumors'],
     ];
 
+    const satchelList = (d.satchel || []).map((s) => `${s.name} ×${s.qty}`).join(', ');
+    const carryText = d.carried_item ? `Carrying: ${d.carried_item.replace('_', ' ')}` : null;
+
     this.el.innerHTML = `
       <div class="modal-header">
         <div>
           <div class="modal-title">${d.speaker_name}</div>
           <div class="meta">${d.profession} • ${d.activity} • Traits: ${d.traits.join(', ')}</div>
+          <div class="meta" style="color:var(--text);margin-top:4px;">
+            Mood <strong>${Math.round(d.mood ?? 75)}%</strong> •
+            Hunger <strong>${Math.round(d.hunger ?? 20)}%</strong> •
+            Energy <strong>${Math.round(d.energy ?? 80)}%</strong> •
+            Purse <strong>${d.coin ?? 0}s</strong>
+            ${carryText ? ` • <span class="badge">${carryText}</span>` : ''}
+            ${satchelList ? ` • Satchel: <em>${satchelList}</em>` : ''}
+          </div>
         </div>
         <div style="display:flex;gap:6px;">
           <button id="dlg-tree-btn" class="btn-secondary">Family Tree</button>
@@ -71,13 +82,13 @@ export class DialogueUI {
 
       ${d.can_trade && d.shop_goods.length > 0 ? `
         <div class="trade-box">
-          <div class="facts-title">Trade Counter</div>
+          <div class="facts-title">${d.trade_cart_id !== null ? 'Street Food Cart Stock' : 'Shop Stock Counter'}</div>
           <div class="trade-grid">
             ${d.shop_goods
               .map(
                 (g) => `
                 <button class="btn-secondary trade-btn" data-buy="${g.id}">
-                  <span>${g.name}</span>
+                  <span>${g.name} <small style="color:var(--muted);">(×${g.qty})</small></span>
                   <strong>${g.price}s</strong>
                 </button>
               `
@@ -99,7 +110,9 @@ export class DialogueUI {
     });
     this.el.querySelectorAll('[data-buy]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        if (this.hooks.onBuy) this.hooks.onBuy(btn.dataset.buy);
+        if (this.hooks.onBuy) {
+          this.hooks.onBuy(btn.dataset.buy, d.trade_building_id, d.trade_cart_id, d.citizen_id);
+        }
       });
     });
   }

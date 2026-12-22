@@ -240,6 +240,28 @@ fn handle_api(stream: &mut TcpStream, req: &HttpRequest, state: &AppState) -> st
                 write_json(stream, "404 Not Found", "{\"error\":\"Live world not active\"}")
             }
         }
+        ("GET", "/api/economy") => {
+            let w = state.world.read().unwrap();
+            if let (Some(city), Some(live)) = (w.city.as_ref(), w.live.as_ref()) {
+                write_json(stream, "200 OK", &live.economy_json(city).encode())
+            } else {
+                write_json(stream, "404 Not Found", "{\"error\":\"Live world not active\"}")
+            }
+        }
+        ("GET", "/api/building") => {
+            let bid = req
+                .query
+                .get("id")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            let w = state.world.read().unwrap();
+            if let (Some(city), Some(live)) = (w.city.as_ref(), w.live.as_ref()) {
+                if let Some(j) = live.economy.building_stock_json(city, bid) {
+                    return write_json(stream, "200 OK", &j.encode());
+                }
+            }
+            write_json(stream, "404 Not Found", "{\"error\":\"Building not found\"}")
+        }
         ("GET", "/api/citizen") => {
             let cid = req
                 .query
@@ -500,10 +522,12 @@ fn handle_ws_command(client_id: u64, json: &Json, sender: &WsSender, state: &App
         }
         "buy" => {
             let good_id = json.get("good_id").and_then(|v| v.as_str()).unwrap_or("");
+            let building_id = json.get("building_id").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let cart_id = json.get("cart_id").and_then(|v| v.as_u64()).map(|v| v as usize);
             let res = {
                 let mut w = state.world.write().unwrap();
                 if let Some(ref mut lv) = w.live {
-                    lv.buy_good(client_id, good_id)
+                    lv.buy_good(client_id, good_id, building_id, cart_id)
                 } else {
                     Err("City not live".into())
                 }

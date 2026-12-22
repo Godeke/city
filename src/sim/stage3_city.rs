@@ -54,7 +54,7 @@ impl CityNavGrid {
                 for gx in 0..dim {
                     let wx = origin + (gx as f32 + 0.5) * cs;
                     let rz = city.river_center_z(wx);
-                    if (wz - rz).abs() < 10.0 && wx.abs() > 4.2 {
+                    if (wz - rz).abs() < 10.0 && wx.abs() > 5.0 {
                         cells[idx_of(gx, gz)] = 0;
                     }
                 }
@@ -252,7 +252,7 @@ impl CityNavGrid {
                 continue;
             }
             expanded += 1;
-            if expanded > 8500 {
+            if expanded > 26000 {
                 break;
             }
             let cx = (idx % self.dim) as isize;
@@ -496,6 +496,34 @@ pub struct TreeProp {
     pub scale: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixtureKind {
+    FoodCart,
+    TownWell,
+    Bench,
+}
+
+impl FixtureKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FixtureKind::FoodCart => "food_cart",
+            FixtureKind::TownWell => "town_well",
+            FixtureKind::Bench => "bench",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StreetFixture {
+    pub id: usize,
+    pub kind: FixtureKind,
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub rot_y: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct City {
     pub seed: u64,
@@ -516,6 +544,7 @@ pub struct City {
     pub walls: Vec<WallSegment>,
     pub monuments: Vec<CityMonument>,
     pub trees: Vec<TreeProp>,
+    pub fixtures: Vec<StreetFixture>,
     pub era_summary: Vec<String>,
     pub nav: CityNavGrid,
 }
@@ -581,6 +610,7 @@ impl City {
             walls: Vec::new(),
             monuments: Vec::new(),
             trees: Vec::new(),
+            fixtures: Vec::new(),
             era_summary: Vec::new(),
             nav: CityNavGrid {
                 dim: 1,
@@ -1118,6 +1148,37 @@ impl City {
             }
         }
 
+        // 8b. Street Food Carts, Town Wells, and Plaza/Avenue Benches
+        let fixture_specs: Vec<(FixtureKind, &str, f32, f32, f32)> = vec![
+            (FixtureKind::FoodCart, "Plaza Stew & Pie Cart", 9.8, 9.8, -2.35),
+            (FixtureKind::FoodCart, "Market Ward Loaf & Skewer Cart", 29.0, 7.5, std::f32::consts::PI),
+            (FixtureKind::FoodCart, "Northgate Wayfarer Soup Cart", -8.5, -68.0, std::f32::consts::FRAC_PI_2),
+            (FixtureKind::TownWell, "Old Core Stone Well", -10.5, -10.5, 0.0),
+            (FixtureKind::TownWell, "Artisan Quarter Well", -31.0, -5.5, 0.0),
+            (FixtureKind::TownWell, "Market Ward Well", 31.0, -5.5, 0.0),
+            (FixtureKind::Bench, "South Plaza Bench", 0.0, 12.2, std::f32::consts::PI),
+            (FixtureKind::Bench, "East Plaza Bench", 12.2, 0.0, -std::f32::consts::FRAC_PI_2),
+            (FixtureKind::Bench, "West Plaza Bench", -12.2, 0.0, std::f32::consts::FRAC_PI_2),
+            (FixtureKind::Bench, "North Plaza Bench", 0.0, -12.2, 0.0),
+            (FixtureKind::Bench, "North Avenue Bench", 6.2, -32.0, -std::f32::consts::FRAC_PI_2),
+            (FixtureKind::Bench, "South Avenue Bench", -6.2, 32.0, std::f32::consts::FRAC_PI_2),
+            (FixtureKind::Bench, "East Avenue Bench", 34.0, -6.2, 0.0),
+            (FixtureKind::Bench, "West Avenue Bench", -34.0, 6.2, std::f32::consts::PI),
+        ];
+        for (kind, name, fx, fz, rot_y) in fixture_specs {
+            let fy = city.terrain_height(fx, fz);
+            let id = city.fixtures.len();
+            city.fixtures.push(StreetFixture {
+                id,
+                kind,
+                name: name.to_string(),
+                x: fx,
+                y: fy,
+                z: fz,
+                rot_y,
+            });
+        }
+
         // 9. Compile Era Summary & build 2D A* street navigation grid
         city.era_summary = vec![
             format!("Era 1 (Founding, Y{}): Stone keep, central shrine, and cardinal footpaths laid by {}.", settle.founded_year, culture.name),
@@ -1232,6 +1293,19 @@ impl City {
             ])
         }).collect();
         root.push_kv("trees", Json::arr(trees_j));
+        let fixtures_j = self.fixtures.iter().map(|f| {
+            let mut o = Json::obj();
+            o.push_kv("id", Json::Int(f.id as i64));
+            o.push_kv("kind", Json::str(f.kind.as_str()));
+            o.push_kv("name", Json::str(&f.name));
+            o.push_kv("x", f32_round(f.x, 100.0));
+            o.push_kv("y", f32_round(f.y, 100.0));
+            o.push_kv("z", f32_round(f.z, 100.0));
+            o.push_kv("r", f32_round(f.rot_y, 100.0));
+            o
+        }).collect();
+        root.push_kv("fixtures", Json::arr(fixtures_j));
+
         root
     }
 }

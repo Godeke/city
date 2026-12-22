@@ -1,4 +1,6 @@
 #[allow(dead_code)]
+pub mod economy;
+#[allow(dead_code)]
 pub mod stage1_planet;
 #[allow(dead_code)]
 pub mod stage2_region;

@@ -42,6 +42,8 @@ const app = {
   cityData: null,
   societySummary: null,
   liveState: null,
+  insideBuildingId: null,
+  insideBuildingStock: null,
   ws: null,
   wsReady: false,
   pendingJoin: false,
@@ -56,7 +58,13 @@ function wsSend(obj) {
 const archiveUI = new ArchiveUI(document.getElementById('archive-modal'), {});
 const dialogueUI = new DialogueUI(document.getElementById('dialogue-modal'), {
   onAskTopic: (citizenId, topic) => wsSend({ type: 'talk', citizen_id: citizenId, topic }),
-  onBuy: (goodId) => wsSend({ type: 'buy', good_id: goodId }),
+  onBuy: (goodId, buildingId, cartId, citizenId) => {
+    wsSend({ type: 'buy', good_id: goodId, building_id: buildingId, cart_id: cartId });
+    // Refresh speaker's trade counter right after purchase so real stock decrements visibly
+    if (citizenId !== undefined) {
+      setTimeout(() => wsSend({ type: 'talk', citizen_id: citizenId, topic: 'work' }), 180);
+    }
+  },
   onInspectCitizen: (citizenId) => {
     dialogueUI.close();
     archiveUI.openCitizen(citizenId);
@@ -179,6 +187,24 @@ async function openCityView(prefetchedCity = null, prefetchedSociety = null) {
     },
     onToggleArchive: (tab) => archiveUI.toggle(tab),
     onContextUpdate: (ctx) => {
+      const bId = ctx.building ? ctx.building.id : null;
+      if (bId !== app.insideBuildingId) {
+        app.insideBuildingId = bId;
+        app.insideBuildingStock = null;
+        if (bId !== null) {
+          fetch(`/api/building?id=${bId}`)
+            .then((r) => (r.ok ? r.json() : null))
+            .then((st) => {
+              if (app.insideBuildingId === bId) {
+                app.insideBuildingStock = st;
+                renderCityHud();
+              }
+            })
+            .catch(() => {});
+        } else {
+          renderCityHud();
+        }
+      }
       if (ctx.nearest) {
         if (ctx.nearest.kind === 'door') {
           const b = ctx.nearest.data;
@@ -225,15 +251,16 @@ function renderCityHud() {
     const dz = b.z - b.door[1];
     return [label, b.door[0], b.door[1], Math.atan2(dx, dz)];
   };
+  const cart = (app.cityData.fixtures || []).find((f) => f.kind === 'food_cart');
   const landmarks = [
     ['Central Plaza', 0, 10, Math.PI],
+    cart ? ['Food Cart', cart.x + Math.sin(cart.r) * 2.2, cart.z + Math.cos(cart.r) * 2.2, cart.r + Math.PI] : null,
     doorStop('Smithy', 'Smithy'),
     doorStop('Bakery', 'Bakery'),
     doorStop('Weaver', 'Weaver\'s Hall'),
     doorStop('Apothecary', 'Apothecary'),
     doorStop('Tavern', 'Tavern'),
     doorStop('Grand Archive', 'Civic Archive'),
-    doorStop('Market Hall', 'Market Hall'),
   ].filter(Boolean);
 
   leftPanel.innerHTML = `
@@ -274,6 +301,16 @@ function renderCityHud() {
           )
           .join('')
       : '<div class="meta">Empty satchel — buy bread or stew from bakers & tavernkeepers.</div>'}
+
+    ${app.insideBuildingStock ? `
+      <h3>${app.insideBuildingStock.kind === 'Residence' ? 'Home Pantry' : 'Shop Stockroom'}: ${app.insideBuildingStock.name}</h3>
+      <div class="card">
+        <div class="stat-row"><span>Treasury</span><strong>${app.insideBuildingStock.coin}s</strong></div>
+        ${(app.insideBuildingStock.items || []).length > 0
+          ? app.insideBuildingStock.items.map((i) => `<div class="stat-row"><span>${i.name}</span><strong>×${i.qty}</strong></div>`).join('')
+          : '<div class="meta">Empty stock / pantry</div>'}
+      </div>
+    ` : ''}
 
     <h3>Quick Waypoints</h3>
     <div class="overlay-grid">

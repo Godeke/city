@@ -72,6 +72,7 @@ export class CityView {
     this.buildRoadsAndWalls();
     this.buildBuildings();
     this.buildMonumentsAndTrees();
+    this.buildStreetFixtures();
     this.buildLocalPlayerAvatar();
     this.bindInputs();
 
@@ -875,6 +876,138 @@ export class CityView {
     }
   }
 
+  buildStreetFixtures() {
+    const woodMat = new THREE.MeshStandardMaterial({ color: 0x825b38, map: this.tex.woodWall.map, bumpMap: this.tex.woodWall.bumpMap, bumpScale: 0.03, roughness: 0.88 });
+    const darkWood = new THREE.MeshStandardMaterial({ color: 0x4f3521, roughness: 0.9 });
+    const stoneMat = new THREE.MeshStandardMaterial({ color: 0x9c968c, map: this.tex.ashlarStone.map, bumpMap: this.tex.ashlarStone.bumpMap, bumpScale: 0.05, roughness: 0.9 });
+    const roofMat = new THREE.MeshStandardMaterial({ color: 0x9c4e38, map: this.tex.roofShingles.map, bumpMap: this.tex.roofShingles.bumpMap, bumpScale: 0.05, roughness: 0.85 });
+    const canopyMat = new THREE.MeshStandardMaterial({ color: 0xa63830, flatShading: true, roughness: 0.85 });
+    const stripeMat = new THREE.MeshStandardMaterial({ color: 0xebe2cf, flatShading: true, roughness: 0.88 });
+    const ironMat = new THREE.MeshStandardMaterial({ color: 0x2d3138, metalness: 0.5, roughness: 0.5 });
+    const emberMat = new THREE.MeshStandardMaterial({ color: 0xff8c24, emissive: 0xe64b0e });
+    const breadMat = new THREE.MeshStandardMaterial({ color: 0xc98a42, flatShading: true });
+    const waterMat = new THREE.MeshStandardMaterial({ color: 0x205a80, roughness: 0.25 });
+
+    for (const f of this.city.fixtures || []) {
+      const g = new THREE.Group();
+      g.position.set(f.x, f.y, f.z);
+      g.rotation.y = f.r;
+
+      if (f.kind === 'food_cart') {
+        // Wheeled medieval street food cart with canopy, cauldron of hot stew & stacked bread!
+        const body = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.72, 1.05), woodMat);
+        body.position.y = 0.78;
+        const counter = new THREE.Mesh(new THREE.BoxGeometry(2.24, 0.1, 1.18), darkWood);
+        counter.position.y = 1.16;
+        g.add(body, counter);
+
+        // Twin wooden wheels
+        for (const wx of [-0.95, 0.95]) {
+          const wheel = new THREE.Mesh(new THREE.TorusGeometry(0.38, 0.06, 6, 12), darkWood);
+          wheel.rotation.y = Math.PI / 2;
+          wheel.position.set(wx, 0.4, 0);
+          g.add(wheel);
+        }
+        // Canopy posts + striped awning
+        for (const [px, pz] of [[-0.98, -0.48], [0.98, -0.48], [-0.98, 0.48], [0.98, 0.48]]) {
+          const post = new THREE.Mesh(new THREE.BoxGeometry(0.08, 1.25, 0.08), darkWood);
+          post.position.set(px, 1.78, pz);
+          g.add(post);
+        }
+        const canopy = new THREE.Mesh(new THREE.BoxGeometry(2.35, 0.08, 1.32), canopyMat);
+        canopy.position.set(0, 2.42, 0);
+        canopy.rotation.x = 0.14;
+        const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.75, 0.09, 1.33), stripeMat);
+        stripe.position.set(0, 2.43, 0);
+        stripe.rotation.x = 0.14;
+        // Steaming iron stew pot over glowing coals + bread loaves
+        const pot = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.22, 0.34, 8), ironMat);
+        pot.position.set(-0.52, 1.36, 0);
+        const fire = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.2, 0.08, 6), emberMat);
+        fire.position.set(-0.52, 1.22, 0);
+        const loaf1 = new THREE.Mesh(new THREE.SphereGeometry(0.16, 7, 5), breadMat);
+        loaf1.scale.set(1.3, 0.65, 0.9);
+        loaf1.position.set(0.35, 1.28, 0.1);
+        const loaf2 = loaf1.clone();
+        loaf2.position.set(0.65, 1.28, -0.1);
+        const label = makeLabelSprite(f.name, 'rgba(18,22,30,0.82)', '#f5c76b');
+        label.position.set(0, 3.05, 0);
+        g.add(canopy, stripe, pot, fire, loaf1, loaf2, label);
+        this.addObbCollider(f.x, f.z, 2.25, 1.2, f.r);
+      } else if (f.kind === 'town_well') {
+        // Circular ashlar stone well with blue water, timber posts & shingled roof
+        const rim = new THREE.Mesh(new THREE.CylinderGeometry(1.15, 1.25, 0.95, 10), stoneMat);
+        rim.position.y = 0.48;
+        const water = new THREE.Mesh(new THREE.CylinderGeometry(0.92, 0.92, 0.08, 10), waterMat);
+        water.position.y = 0.78;
+        const p1 = new THREE.Mesh(new THREE.BoxGeometry(0.14, 1.65, 0.14), darkWood);
+        p1.position.set(-0.95, 1.55, 0);
+        const p2 = p1.clone();
+        p2.position.set(0.95, 1.55, 0);
+        const roller = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 1.9, 7), woodMat);
+        roller.rotation.z = Math.PI / 2;
+        roller.position.y = 1.65;
+        const roof = new THREE.Mesh(new THREE.ConeGeometry(1.65, 0.95, 4), roofMat);
+        roof.rotation.y = Math.PI / 4;
+        roof.position.y = 2.75;
+        g.add(rim, water, p1, p2, roller, roof);
+        this.addCircleCollider(f.x, f.z, 1.32);
+      } else if (f.kind === 'bench') {
+        const seat = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.1, 0.52), woodMat);
+        seat.position.y = 0.48;
+        const back = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.36, 0.08), woodMat);
+        back.position.set(0, 0.76, -0.22);
+        const legL = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.46, 0.46), darkWood);
+        legL.position.set(-0.78, 0.23, 0);
+        const legR = legL.clone();
+        legR.position.set(0.78, 0.23, 0);
+        g.add(seat, back, legL, legR);
+        this.addObbCollider(f.x, f.z, 1.92, 0.56, f.r);
+      }
+      this.scene.add(g);
+    }
+  }
+
+  buildCarriedProp(kind) {
+    const g = new THREE.Group();
+    if (kind === 'bread') {
+      const m = new THREE.Mesh(new THREE.SphereGeometry(0.17, 7, 5), new THREE.MeshStandardMaterial({ color: 0xc98a42, flatShading: true }));
+      m.scale.set(1.35, 0.68, 0.9);
+      g.add(m);
+    } else if (kind === 'grain_sack') {
+      const m = new THREE.Mesh(new THREE.SphereGeometry(0.22, 7, 6), new THREE.MeshStandardMaterial({ color: 0xd8cdb8, flatShading: true }));
+      m.scale.set(1.0, 1.3, 0.85);
+      g.add(m);
+    } else if (kind === 'firewood') {
+      const mat = new THREE.MeshStandardMaterial({ color: 0x6b4a2b, flatShading: true });
+      for (const [oy, oz] of [[-0.06, 0], [0.06, -0.05], [0.06, 0.05]]) {
+        const log = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 0.48, 6), mat);
+        log.rotation.z = Math.PI / 2;
+        log.position.set(0, oy, oz);
+        g.add(log);
+      }
+    } else if (kind === 'water_bucket') {
+      const bucket = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.11, 0.26, 7), new THREE.MeshStandardMaterial({ color: 0x6e4c30, flatShading: true }));
+      const water = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 0.03, 7), new THREE.MeshStandardMaterial({ color: 0x2a6e99 }));
+      water.position.y = 0.12;
+      g.add(bucket, water);
+    } else if (kind === 'basket') {
+      const b = new THREE.Mesh(new THREE.CylinderGeometry(0.19, 0.14, 0.22, 7), new THREE.MeshStandardMaterial({ color: 0xb88b4a, flatShading: true }));
+      g.add(b);
+    } else if (kind === 'tools') {
+      const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.46, 5), new THREE.MeshStandardMaterial({ color: 0x6e4c30 }));
+      handle.rotation.z = Math.PI / 3;
+      const head = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.09, 0.09), new THREE.MeshStandardMaterial({ color: 0x8d97a6, metalness: 0.6 }));
+      head.position.set(0.16, 0.12, 0);
+      g.add(handle, head);
+    } else {
+      // Strapped wooden cargo crate
+      const c = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.32, 0.36), new THREE.MeshStandardMaterial({ color: 0xa68054, flatShading: true }));
+      g.add(c);
+    }
+    return g;
+  }
+
   createCharacterMesh(cloakColor, labelText = null) {
     const g = new THREE.Group();
     const cloakMat = new THREE.MeshStandardMaterial({ color: cloakColor, flatShading: true });
@@ -897,9 +1030,13 @@ export class CityView {
     };
     const leftArm = makeArm(-0.31);
     const rightArm = makeArm(0.31);
-    g.add(cloak, head, leftArm, rightArm);
+    const carrySlot = new THREE.Group();
+    carrySlot.position.set(0, 0.92, 0.38);
+    g.add(cloak, head, leftArm, rightArm, carrySlot);
     g.userData.leftArm = leftArm;
     g.userData.rightArm = rightArm;
+    g.userData.carrySlot = carrySlot;
+    g.userData.carriedKind = '';
 
     if (labelText) {
       const sp = makeLabelSprite(labelText, 'rgba(14,19,28,0.85)', '#9cd3ff');
@@ -921,7 +1058,7 @@ export class CityView {
 
     // Sync all living NPCs
     for (const row of msg.npcs || []) {
-      const [id, x, y, z, yaw, r, g, b, name, profession, activity, insideBldg = -1, isWorking = false] = row;
+      const [id, x, y, z, yaw, r, g, b, name, profession, activity, insideBldg = -1, isWorking = false, carriedItem = ''] = row;
       let entry = this.npcMap.get(id);
       if (!entry) {
         const mesh = this.createCharacterMesh(new THREE.Color(r / 255, g / 255, b / 255));
@@ -932,7 +1069,7 @@ export class CityView {
           curPos: new THREE.Vector3(x, y, z),
           targetPos: new THREE.Vector3(x, y, z),
           yaw,
-          meta: { id, name, profession, activity, insideBldg, isWorking },
+          meta: { id, name, profession, activity, insideBldg, isWorking, carriedItem },
         };
         this.npcMap.set(id, entry);
       } else {
@@ -941,6 +1078,17 @@ export class CityView {
         entry.meta.activity = activity;
         entry.meta.insideBldg = insideBldg;
         entry.meta.isWorking = isWorking;
+        entry.meta.carriedItem = carriedItem;
+      }
+
+      // Update visible 3D carried item prop in the NPC's hands when it changes!
+      if (entry.group.userData.carriedKind !== carriedItem) {
+        const slot = entry.group.userData.carrySlot;
+        while (slot.children.length > 0) slot.remove(slot.children[0]);
+        if (carriedItem) {
+          slot.add(this.buildCarriedProp(carriedItem));
+        }
+        entry.group.userData.carriedKind = carriedItem;
       }
     }
 
@@ -1173,11 +1321,14 @@ export class CityView {
       const la = entry.group.userData.leftArm;
       const ra = entry.group.userData.rightArm;
       if (la && ra) {
-        if (moved) {
+        if (entry.meta.carriedItem) {
+          // Hold arms forward carrying crate / bread / basket / firewood / water bucket!
+          la.rotation.x = -0.95;
+          ra.rotation.x = -0.95;
+        } else if (moved) {
           la.rotation.x = Math.sin(phase) * 0.55;
           ra.rotation.x = -Math.sin(phase) * 0.55;
         } else if (entry.meta.isWorking) {
-          // Active crafting / hammering / kneading / weaving / writing arm motion!
           la.rotation.x = -0.55 + Math.sin(phase * 1.1) * 0.25;
           ra.rotation.x = -0.85 + Math.sin(phase * 1.45) * 0.48;
         } else {
