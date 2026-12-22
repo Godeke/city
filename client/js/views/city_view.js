@@ -1,6 +1,7 @@
 import * as THREE from '/vendor/three.module.min.js';
 import { buildPropMesh } from '/js/views/interior_props.js';
 import { getCityTextures, scaleBoxUVs, scalePlaneUVs } from '/js/views/textures.js';
+import { createCharacterMesh } from '/js/views/character_mesh.js';
 
 function rgb(arr) {
   return new THREE.Color(arr[0] / 255, arr[1] / 255, arr[2] / 255);
@@ -1008,46 +1009,13 @@ export class CityView {
     return g;
   }
 
-  createCharacterMesh(cloakColor, labelText = null) {
-    const g = new THREE.Group();
-    const cloakMat = new THREE.MeshStandardMaterial({ color: cloakColor, flatShading: true });
-    const skinMat = new THREE.MeshStandardMaterial({ color: 0xe6c4a4, flatShading: true });
-    const cloak = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.36, 1.18, 7), cloakMat);
-    cloak.position.y = 0.64;
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.22, 8, 7), skinMat);
-    head.position.y = 1.44;
-
-    // Articulated arms for walking stride and crafting/working animations
-    const makeArm = (xOff) => {
-      const pivot = new THREE.Group();
-      pivot.position.set(xOff, 1.16, 0);
-      const sleeve = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.48, 0.13), cloakMat);
-      sleeve.position.y = -0.22;
-      const hand = new THREE.Mesh(new THREE.SphereGeometry(0.065, 6, 5), skinMat);
-      hand.position.y = -0.48;
-      pivot.add(sleeve, hand);
-      return pivot;
-    };
-    const leftArm = makeArm(-0.31);
-    const rightArm = makeArm(0.31);
-    const carrySlot = new THREE.Group();
-    carrySlot.position.set(0, 0.92, 0.38);
-    g.add(cloak, head, leftArm, rightArm, carrySlot);
-    g.userData.leftArm = leftArm;
-    g.userData.rightArm = rightArm;
-    g.userData.carrySlot = carrySlot;
-    g.userData.carriedKind = '';
-
-    if (labelText) {
-      const sp = makeLabelSprite(labelText, 'rgba(14,19,28,0.85)', '#9cd3ff');
-      sp.position.y = 2.2;
-      g.add(sp);
-    }
-    return g;
-  }
-
   buildLocalPlayerAvatar() {
-    this.playerMesh = this.createCharacterMesh(0xe0b352);
+    this._localAvatarKey = null;
+    this.playerMesh = createCharacterMesh({
+      id: 0,
+      cloakColor: 0xe0b352,
+      isPlayer: true,
+    });
     this.playerMesh.position.copy(this.playerPos);
     this.scene.add(this.playerMesh);
   }
@@ -1058,10 +1026,15 @@ export class CityView {
 
     // Sync all living NPCs
     for (const row of msg.npcs || []) {
-      const [id, x, y, z, yaw, r, g, b, name, profession, activity, insideBldg = -1, isWorking = false, carriedItem = ''] = row;
+      const [id, x, y, z, yaw, r, g, b, name, profession, activity, insideBldg = -1, isWorking = false, carriedItem = '', age = 28] = row;
       let entry = this.npcMap.get(id);
       if (!entry) {
-        const mesh = this.createCharacterMesh(new THREE.Color(r / 255, g / 255, b / 255));
+        const mesh = createCharacterMesh({
+          id,
+          cloakColor: new THREE.Color(r / 255, g / 255, b / 255),
+          profession,
+          age,
+        });
         mesh.position.set(x, y, z);
         this.scene.add(mesh);
         entry = {
@@ -1069,7 +1042,7 @@ export class CityView {
           curPos: new THREE.Vector3(x, y, z),
           targetPos: new THREE.Vector3(x, y, z),
           yaw,
-          meta: { id, name, profession, activity, insideBldg, isWorking, carriedItem },
+          meta: { id, name, profession, activity, insideBldg, isWorking, carriedItem, age },
         };
         this.npcMap.set(id, entry);
       } else {
@@ -1092,14 +1065,35 @@ export class CityView {
       }
     }
 
-    // Sync other connected multiplayer players
+    // Sync all connected multiplayer players (including local player's server-assigned cloak color & appearance!)
     const seenPlayers = new Set();
     for (const p of msg.players || []) {
-      if (p.id === localClientId) continue;
+      if (p.id === localClientId) {
+        const key = `${p.id}:${(p.color || []).join(',')}`;
+        if (this._localAvatarKey !== key && p.color) {
+          this._localAvatarKey = key;
+          this.scene.remove(this.playerMesh);
+          this.playerMesh = createCharacterMesh({
+            id: p.id,
+            cloakColor: rgb(p.color),
+            isPlayer: true,
+          });
+          this.playerMesh.position.copy(this.playerPos);
+          this.playerMesh.rotation.y = this.playerYaw;
+          this.playerMesh.visible = !this.firstPerson;
+          this.scene.add(this.playerMesh);
+        }
+        continue;
+      }
       seenPlayers.add(p.id);
       let entry = this.remotePlayers.get(p.id);
       if (!entry) {
-        const mesh = this.createCharacterMesh(rgb(p.color), p.name);
+        const mesh = createCharacterMesh({
+          id: p.id,
+          cloakColor: rgb(p.color),
+          isPlayer: true,
+          labelText: p.name,
+        });
         mesh.position.set(p.x, p.y, p.z);
         this.scene.add(mesh);
         entry = {

@@ -31,6 +31,7 @@ pub enum Activity {
     WellVisit,
     TavernSocializing,
     VisitingFriend,
+    Chatting,
     Patrolling,
     Strolling,
 }
@@ -49,6 +50,7 @@ impl Activity {
             Activity::WellVisit => "Drawing water at the well",
             Activity::TavernSocializing => "Socializing at the tavern",
             Activity::VisitingFriend => "Visiting a friend",
+            Activity::Chatting => "Chatting on the street",
             Activity::Patrolling => "Patrolling the streets",
             Activity::Strolling => "Strolling the plaza",
         }
@@ -95,6 +97,8 @@ pub struct NpcAgent {
     pub ate_lunch_day: u32,
     pub ate_dinner_day: u32,
     pub well_visit_day: u32,
+    pub chat_partner: Option<usize>,       // Citizen ID currently chatting with on the street
+    pub chat_cooldown: f32,                // Seconds before starting another spontaneous street chat
 }
 
 impl NpcAgent {
@@ -458,12 +462,14 @@ impl LiveWorld {
                 ate_lunch_day: 0,
                 ate_dinner_day: 0,
                 well_visit_day: 0,
+                chat_partner: None,
+                chat_cooldown: rng.range_f32(3.0, 14.0),
             });
         }
 
         let market = build_market_mirror(&economy);
 
-        Self {
+        let mut live = Self {
             year: society.current_year,
             day_of_year: 14,
             minute_of_day: 9.0 * 60.0,
@@ -483,7 +489,18 @@ impl LiveWorld {
             nav_log: VecDeque::with_capacity(120),
             total_blocked_events: 0,
             total_reroutes: 0,
+        };
+
+        // Give all spawned outdoor walkers an initial A* route right away so nobody starts standing idle!
+        for idx in 0..live.agents.len() {
+            if live.agents[idx].inside_building.is_none() && live.agents[idx].cart_vendor_fixture.is_none() {
+                let cid = live.agents[idx].citizen_id;
+                let cname = society.citizens[cid].full_name();
+                let (gx, gz) = pick_walkable_outdoor_spot(city, &mut live.rng, 12.0, 68.0);
+                live.assign_route(idx, gx, gz, None, city, &cname);
+            }
         }
+        live
     }
 
     fn record_nav_block(
@@ -758,7 +775,10 @@ impl LiveWorld {
             let bed_h = self.agents[idx].bedtime_hour;
             let cart_vendor_fid = self.agents[idx].cart_vendor_fixture;
 
-            // Update needs smoothly
+            // Update needs & chat cooldown smoothly
+            if self.agents[idx].chat_cooldown > 0.0 {
+                self.agents[idx].chat_cooldown = (self.agents[idx].chat_cooldown - dt_real_sec).max(0.0);
+            }
             self.agents[idx].hunger = (self.agents[idx].hunger + dt_game_min * 0.052).min(100.0);
             if self.agents[idx].activity != Activity::Sleeping {
                 self.agents[idx].energy = (self.agents[idx].energy - dt_game_min * 0.045).max(5.0);
@@ -767,8 +787,9 @@ impl LiveWorld {
                 self.agents[idx].mood = (self.agents[idx].mood - dt_game_min * 0.05).max(15.0);
             }
 
-            // Active physical HaulOrder takes priority until pickup + delivery finishes!
+            // Active physical HaulOrder or spontaneous Street Chat continues until finished!
             let active_haul = self.agents[idx].haul.is_some();
+            let active_chat = self.agents[idx].activity == Activity::Chatting && self.agents[idx].station_timer > 0.0;
 
             // Anti-rush-hour, staggered & need-driven intent selection
             let is_night = global_hour < (shift_start - 1.1).max(4.8) || global_hour >= bed_h;
@@ -780,6 +801,8 @@ impl LiveWorld {
 
             let (desired_act, desired_bldg): (Activity, Option<usize>) = if active_haul {
                 (Activity::Hauling, self.agents[idx].target_building)
+            } else if active_chat && !is_night && !is_family_dinner_time {
+                (Activity::Chatting, None)
             } else if prof == Profession::Guard {
                 let night_watch = cid % 2 == 0;
                 if night_watch {
@@ -872,9 +895,11 @@ impl LiveWorld {
 
             // Transition to new activity / destination cleanly
             if !active_haul
+                && !(active_chat && desired_act == Activity::Chatting)
                 && (self.agents[idx].activity != desired_act
                     || self.agents[idx].target_building != desired_bldg)
             {
+                self.agents[idx].chat_partner = None;
                 // Pack lunch into satchel when heading out from home in the morning!
                 if self.agents[idx].activity == Activity::AtHome
                     && desired_act == Activity::Working
@@ -1024,10 +1049,8 @@ impl LiveWorld {
                                 };
                                 self.agents[idx].station_timer = self.rng.range_f32(7.0, 14.0);
                                 self.assign_route(idx, wx, wz, Some(bid), city, &citizen_name);
-                            } else if desired_act == Activity::Working
-                                && matches!(prof, Profession::Laborer | Profession::Farmer | Profession::Merchant | Profession::Carpenter | Profession::Baker)
-                            {
-                                // Dispatch free worker on a REAL physical hauling trip between farms/warehouses -> shops/carts!
+                            } else if desired_act == Activity::Working {
+                                // Overflow worker: dispatch a real physical haul OR a building-to-building courier errand (never idle in a field!)
                                 if let Some(order) = self.economy.find_hauling_order(city) {
                                     let src_b = &city.buildings[order.source_building];
                                     self.agents[idx].activity = Activity::Hauling;
@@ -1035,20 +1058,21 @@ impl LiveWorld {
                                     self.agents[idx].haul = Some(order);
                                     self.assign_route(idx, src_b.door_x, src_b.door_z, None, city, &citizen_name);
                                 } else {
-                                    let (gx, gz) = pick_walkable_outdoor_spot(city, &mut self.rng, 16.0, 72.0);
-                                    self.agents[idx].task_label = format!("Running errands for {}", b.name);
-                                    self.agents[idx].station_timer = self.rng.range_f32(3.0, 6.0);
-                                    self.assign_route(idx, gx, gz, None, city, &citizen_name);
+                                    let dest_b = pick_errand_building(city, bid, &mut self.rng);
+                                    self.agents[idx].carried_item = Some("basket".into());
+                                    self.agents[idx].task_label = format!("Delivering order to {}", dest_b.name);
+                                    self.agents[idx].station_timer = self.rng.range_f32(1.5, 2.8);
+                                    self.assign_route(idx, dest_b.door_x, dest_b.door_z, None, city, &citizen_name);
                                 }
                             } else {
                                 let (gx, gz) = pick_walkable_outdoor_spot(city, &mut self.rng, 16.0, 72.0);
-                                self.agents[idx].task_label = format!("Running errands for {}", b.name);
-                                self.agents[idx].station_timer = self.rng.range_f32(3.0, 6.0);
+                                self.agents[idx].task_label = Activity::Strolling.as_str().to_string();
+                                self.agents[idx].station_timer = self.rng.range_f32(2.0, 4.5);
                                 self.assign_route(idx, gx, gz, None, city, &citizen_name);
                             }
                         }
                     }
-                    Activity::Hauling => {}
+                    Activity::Hauling | Activity::Chatting => {}
                 }
             }
 
@@ -1292,61 +1316,104 @@ impl LiveWorld {
                     }
                     Activity::Working => {
                         if self.agents[idx].station_timer <= 0.0 {
-                            self.agents[idx].station_timer = self.rng.range_f32(8.0, 15.0);
                             if let Some(bid) = self.agents[idx].target_building {
-                                let bkind = city.buildings[bid].kind;
-                                let bname = city.buildings[bid].name.clone();
-                                // Execute real workshop crafting recipe!
-                                match self.economy.run_workshop_recipe(bid, bkind) {
-                                    Ok(_) => {
-                                        // Rotate to a free workstation inside the shop
-                                        let b = &city.buildings[bid];
-                                        if !b.workstations.is_empty() {
-                                            let cur_s = self.agents[idx].station_idx;
-                                            let n_st = b.workstations.len();
-                                            let start_off = cur_s.map(|s| (s + 1) % n_st).unwrap_or(0);
-                                            if let Some(next_s) = (0..n_st)
-                                                .map(|k| (start_off + k) % n_st)
-                                                .find(|&si| {
-                                                    Some(si) != cur_s
-                                                        && !self.agents.iter().enumerate().any(|(j, other)| {
-                                                            j != idx && other.target_building == Some(bid) && other.station_idx == Some(si)
-                                                        })
-                                                })
-                                            {
-                                                let st = &b.workstations[next_s];
-                                                let (wx, wz) = b.local_to_world(st.lx, st.lz);
-                                                self.agents[idx].station_idx = Some(next_s);
-                                                self.agents[idx].target_yaw = Some(b.facing + st.face_yaw);
-                                                self.agents[idx].task_label = st.label.clone();
-                                                self.assign_route(idx, wx, wz, Some(bid), city, &citizen_name);
+                                if self.agents[idx].station_idx.is_none() {
+                                    // Outdoor errand courier finished brief handoff at building door -> immediately take a free station, real haul, or next building errand!
+                                    let b = &city.buildings[bid];
+                                    let free_s = (0..b.workstations.len()).find(|&si| {
+                                        !self.agents.iter().enumerate().any(|(j, other)| {
+                                            j != idx && other.target_building == Some(bid) && other.station_idx == Some(si)
+                                        })
+                                    });
+                                    if let Some(sidx) = free_s {
+                                        let st = &b.workstations[sidx];
+                                        let (wx, wz) = b.local_to_world(st.lx, st.lz);
+                                        self.agents[idx].carried_item = None;
+                                        self.agents[idx].station_idx = Some(sidx);
+                                        self.agents[idx].target_yaw = Some(b.facing + st.face_yaw);
+                                        self.agents[idx].task_label = st.label.clone();
+                                        self.agents[idx].station_timer = self.rng.range_f32(8.0, 14.0);
+                                        self.assign_route(idx, wx, wz, Some(bid), city, &citizen_name);
+                                    } else if let Some(order) = self.economy.find_hauling_order(city) {
+                                        let src_b = &city.buildings[order.source_building];
+                                        self.agents[idx].carried_item = None;
+                                        self.agents[idx].activity = Activity::Hauling;
+                                        self.agents[idx].task_label = format!("Fetching {} from {}", order.good, src_b.name);
+                                        self.agents[idx].haul = Some(order);
+                                        self.assign_route(idx, src_b.door_x, src_b.door_z, None, city, &citizen_name);
+                                    } else {
+                                        let dest_b = pick_errand_building(city, bid, &mut self.rng);
+                                        self.agents[idx].carried_item = Some("basket".into());
+                                        self.agents[idx].task_label = format!("Delivering order to {}", dest_b.name);
+                                        self.agents[idx].station_timer = self.rng.range_f32(1.5, 2.8);
+                                        self.assign_route(idx, dest_b.door_x, dest_b.door_z, None, city, &citizen_name);
+                                    }
+                                } else {
+                                    // Indoor worker at a real workstation -> execute crafting recipe & rotate stations!
+                                    self.agents[idx].station_timer = self.rng.range_f32(8.0, 15.0);
+                                    let bkind = city.buildings[bid].kind;
+                                    let bname = city.buildings[bid].name.clone();
+                                    match self.economy.run_workshop_recipe(bid, bkind) {
+                                        Ok(_) => {
+                                            let b = &city.buildings[bid];
+                                            if !b.workstations.is_empty() {
+                                                let cur_s = self.agents[idx].station_idx;
+                                                let n_st = b.workstations.len();
+                                                let start_off = cur_s.map(|s| (s + 1) % n_st).unwrap_or(0);
+                                                if let Some(next_s) = (0..n_st)
+                                                    .map(|k| (start_off + k) % n_st)
+                                                    .find(|&si| {
+                                                        Some(si) != cur_s
+                                                            && !self.agents.iter().enumerate().any(|(j, other)| {
+                                                                j != idx && other.target_building == Some(bid) && other.station_idx == Some(si)
+                                                            })
+                                                    })
+                                                {
+                                                    let st = &b.workstations[next_s];
+                                                    let (wx, wz) = b.local_to_world(st.lx, st.lz);
+                                                    self.agents[idx].station_idx = Some(next_s);
+                                                    self.agents[idx].target_yaw = Some(b.facing + st.face_yaw);
+                                                    self.agents[idx].task_label = st.label.clone();
+                                                    self.assign_route(idx, wx, wz, Some(bid), city, &citizen_name);
+                                                }
                                             }
                                         }
-                                    }
-                                    Err(missing) => {
-                                        // Shop is short on raw input! Dispatch this worker to fetch it from Warehouse/Farm!
-                                        self.economy.record_shortage(format!("{bname} ran low on {missing}."));
-                                        if let Some(src) = self.economy.find_source_building(city, missing, 4, Some(bid)) {
-                                            let src_b = &city.buildings[src];
-                                            self.agents[idx].station_idx = None;
-                                            self.agents[idx].activity = Activity::Hauling;
-                                            self.agents[idx].task_label = format!("Fetching {missing} from {}", src_b.name);
-                                            self.agents[idx].haul = Some(HaulOrder {
-                                                good: missing.to_string(),
-                                                qty: 5,
-                                                source_building: src,
-                                                dest_building: Some(bid),
-                                                dest_cart: None,
-                                                picked_up: false,
-                                            });
-                                            self.assign_route(idx, src_b.door_x, src_b.door_z, None, city, &citizen_name);
-                                        } else {
-                                            self.agents[idx].task_label = format!("Waiting for {missing} at {bname}");
-                                            self.agents[idx].mood = (self.agents[idx].mood - 4.0).max(20.0);
+                                        Err(missing) => {
+                                            self.economy.record_shortage(format!("{bname} ran low on {missing}."));
+                                            if let Some(src) = self.economy.find_source_building(city, missing, 4, Some(bid)) {
+                                                let src_b = &city.buildings[src];
+                                                self.agents[idx].station_idx = None;
+                                                self.agents[idx].activity = Activity::Hauling;
+                                                self.agents[idx].task_label = format!("Fetching {missing} from {}", src_b.name);
+                                                self.agents[idx].haul = Some(HaulOrder {
+                                                    good: missing.to_string(),
+                                                    qty: 5,
+                                                    source_building: src,
+                                                    dest_building: Some(bid),
+                                                    dest_cart: None,
+                                                    picked_up: false,
+                                                });
+                                                self.assign_route(idx, src_b.door_x, src_b.door_z, None, city, &citizen_name);
+                                            } else {
+                                                self.agents[idx].task_label = format!("Waiting for {missing} at {bname}");
+                                                self.agents[idx].mood = (self.agents[idx].mood - 4.0).max(20.0);
+                                            }
                                         }
                                     }
                                 }
                             }
+                        }
+                    }
+                    Activity::Chatting => {
+                        self.agents[idx].mood = (self.agents[idx].mood + dt_game_min * 0.25).min(100.0);
+                        if self.agents[idx].station_timer <= 0.0 {
+                            self.agents[idx].chat_partner = None;
+                            self.agents[idx].chat_cooldown = self.rng.range_f32(35.0, 65.0);
+                            self.agents[idx].activity = Activity::Strolling;
+                            self.agents[idx].task_label = Activity::Strolling.as_str().to_string();
+                            let (gx, gz) = pick_walkable_outdoor_spot(city, &mut self.rng, 10.0, 66.0);
+                            self.agents[idx].station_timer = self.rng.range_f32(2.5, 5.5);
+                            self.assign_route(idx, gx, gz, None, city, &citizen_name);
                         }
                     }
                     Activity::TavernSocializing => {
@@ -1491,6 +1558,118 @@ impl LiveWorld {
                 } else if city.nav.is_world_walkable(cand_x, cand_z) {
                     self.agents[i].x = cand_x;
                     self.agents[i].z = cand_z;
+                }
+            }
+        }
+
+        // Spontaneous Social-Network Street Chatting: friends, family, spouses, and coworkers stop to chat face-to-face!
+        let can_chat_outdoor = |a: &NpcAgent| -> bool {
+            a.inside_building.is_none()
+                && a.station_idx.is_none()
+                && a.haul.is_none()
+                && a.cart_vendor_fixture.is_none()
+                && a.chat_cooldown <= 0.0
+                && matches!(a.activity, Activity::Strolling | Activity::Working)
+        };
+        let mut new_chats: Vec<(usize, usize, &'static str)> = Vec::new();
+        let mut claimed_chat = vec![false; n_agents];
+        for i in 0..n_agents {
+            if claimed_chat[i] || !can_chat_outdoor(&self.agents[i]) {
+                continue;
+            }
+            let ax = self.agents[i].x;
+            let az = self.agents[i].z;
+            let cx = (ax * 0.5).floor() as i32;
+            let cz = (az * 0.5).floor() as i32;
+            let ci = &society.citizens[self.agents[i].citizen_id];
+            'search_partner: for dz_c in -2..=2 {
+                for dx_c in -2..=2 {
+                    if let Some(bucket) = grid.get(&(cx + dx_c, cz + dz_c)) {
+                        for &j in bucket {
+                            if j <= i || claimed_chat[j] {
+                                continue;
+                            }
+                            let aj = &self.agents[j];
+                            let eligible_j = can_chat_outdoor(aj)
+                                || (aj.activity == Activity::Chatting && aj.inside_building.is_none() && aj.station_timer > 3.0);
+                            if !eligible_j {
+                                continue;
+                            }
+                            let d2 = (aj.x - ax).powi(2) + (aj.z - az).powi(2);
+                            if d2 > 3.8 * 3.8 || d2 < 0.3 {
+                                continue;
+                            }
+                            let cj = &society.citizens[aj.citizen_id];
+                            if let Some(rel) = social_connection(ci, cj) {
+                                claimed_chat[i] = true;
+                                claimed_chat[j] = true;
+                                new_chats.push((i, j, rel));
+                                break 'search_partner;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (i, j, rel) in new_chats {
+            let dur = self.rng.range_f32(6.5, 11.5);
+            let name_i = society.citizens[self.agents[i].citizen_id].full_name();
+            let name_j = society.citizens[self.agents[j].citizen_id].full_name();
+            let dx = self.agents[j].x - self.agents[i].x;
+            let dz = self.agents[j].z - self.agents[i].z;
+            let yaw_ij = dx.atan2(dz);
+            let yaw_ji = (-dx).atan2(-dz);
+
+            self.agents[i].activity = Activity::Chatting;
+            self.agents[i].path.clear();
+            self.agents[i].target_x = self.agents[i].x;
+            self.agents[i].target_z = self.agents[i].z;
+            self.agents[i].target_yaw = Some(yaw_ij);
+            self.agents[i].yaw = yaw_ij;
+            self.agents[i].station_timer = dur;
+            self.agents[i].chat_partner = Some(self.agents[j].citizen_id);
+            self.agents[i].task_label = format!("Chatting with {name_j} ({rel})");
+            self.agents[i].mood = (self.agents[i].mood + 5.0).min(100.0);
+
+            if self.agents[j].activity != Activity::Chatting {
+                self.agents[j].activity = Activity::Chatting;
+                self.agents[j].path.clear();
+                self.agents[j].target_x = self.agents[j].x;
+                self.agents[j].target_z = self.agents[j].z;
+                self.agents[j].target_yaw = Some(yaw_ji);
+                self.agents[j].yaw = yaw_ji;
+                self.agents[j].station_timer = dur;
+                self.agents[j].chat_partner = Some(self.agents[i].citizen_id);
+                self.agents[j].task_label = format!("Chatting with {name_i} ({rel})");
+                self.agents[j].mood = (self.agents[j].mood + 5.0).min(100.0);
+            }
+
+            // Share a rumor/distant fact between chatting citizens!
+            let cid_i = self.agents[i].citizen_id;
+            let cid_j = self.agents[j].citizen_id;
+            if let Some(fact) = society.citizens[cid_i]
+                .facts
+                .iter()
+                .find(|f| f.category == "rumor" || f.category == "distant")
+                .cloned()
+            {
+                let already = society.citizens[cid_j]
+                    .facts
+                    .iter()
+                    .any(|f| f.subject == fact.subject && f.category == fact.category);
+                if !already && society.citizens[cid_j].facts.len() < 12 {
+                    let fid = society.next_fact_id;
+                    society.next_fact_id += 1;
+                    let teller = society.citizens[cid_i].given_name.clone();
+                    society.citizens[cid_j].facts.push(KnownFact {
+                        id: fid,
+                        category: fact.category,
+                        subject: fact.subject,
+                        text: format!("{teller} told me on the street: {}", fact.text),
+                        source: "rumor".into(),
+                        confidence: fact.confidence.saturating_sub(8).max(40),
+                    });
                 }
             }
         }
@@ -1721,7 +1900,7 @@ impl LiveWorld {
         root.push_kv("minute_of_day", f32_round(self.minute_of_day, 10.0));
         root.push_kv("time_scale", f32_round(self.time_scale, 10.0));
 
-        // Compact flat NPC array: [id, x, y, z, yaw, r, g, b, name, profession, task_label, inside_bldg, is_working, carried_item]
+        // Compact flat NPC array: [id, x, y, z, yaw, r, g, b, name, profession, task_label, inside_bldg, is_working, carried_item, age]
         let mut npcs = Vec::with_capacity(self.agents.len());
         for a in &self.agents {
             let c = &society.citizens[a.citizen_id];
@@ -1731,7 +1910,7 @@ impl LiveWorld {
             };
             let is_working = matches!(
                 a.activity,
-                Activity::Working | Activity::TavernSocializing | Activity::Schooling | Activity::FamilyDinner
+                Activity::Working | Activity::TavernSocializing | Activity::Schooling | Activity::FamilyDinner | Activity::Chatting
             );
             let carried = a.carried_item.as_deref().unwrap_or("");
             npcs.push(Json::arr(vec![
@@ -1749,6 +1928,7 @@ impl LiveWorld {
                 Json::Int(inside_id),
                 Json::Bool(is_working),
                 Json::str(carried),
+                Json::Int(c.age(self.year) as i64),
             ]));
         }
         root.push_kv("npcs", Json::arr(npcs));
@@ -1861,6 +2041,53 @@ impl DialoguePayload {
             fo
         }).collect()));
         o
+    }
+}
+
+fn social_connection(a: &Citizen, b: &Citizen) -> Option<&'static str> {
+    if a.rivals.contains(&b.id) {
+        return None;
+    }
+    if a.spouse_id == Some(b.id) {
+        return Some("spouse");
+    }
+    if a.children.contains(&b.id) || b.children.contains(&a.id) {
+        return Some("family");
+    }
+    if a.friends.contains(&b.id) {
+        return Some("friend");
+    }
+    if a.surname == b.surname {
+        return Some("kin");
+    }
+    if a.workplace_id.is_some() && a.workplace_id == b.workplace_id {
+        return Some("coworker");
+    }
+    None
+}
+
+fn pick_errand_building<'a>(city: &'a City, exclude_bid: usize, rng: &mut Rng) -> &'a crate::sim::stage3_city::Building {
+    let hubs: Vec<&crate::sim::stage3_city::Building> = city
+        .buildings
+        .iter()
+        .filter(|b| {
+            b.id != exclude_bid
+                && matches!(
+                    b.kind,
+                    BuildingKind::MarketHall
+                        | BuildingKind::Warehouse
+                        | BuildingKind::GuildHall
+                        | BuildingKind::Archive
+                        | BuildingKind::Bakery
+                        | BuildingKind::Tavern
+                        | BuildingKind::Keep
+                )
+        })
+        .collect();
+    if let Some(&b) = rng.choose(&hubs) {
+        b
+    } else {
+        &city.buildings[0]
     }
 }
 
@@ -2025,5 +2252,37 @@ mod tests {
             "expected families to share dinner from home pantries, got {}",
             live.economy.total_family_dinners
         );
+    }
+
+    #[test]
+    fn outdoor_errands_stay_moving_and_social_chats_trigger() {
+        let planet = Planet::generate(1010, 4);
+        let region = RegionHistory::generate(&planet, 0);
+        let city = City::generate(&region, region.flagship_settlement_id);
+        let mut society = Society::generate(&planet, &region, &city);
+        let mut live = LiveWorld::new(&city, &society);
+
+        live.add_player(1, "SocialObserver".into(), &city);
+        let mut saw_chat = false;
+        for _ in 0..80 {
+            live.tick(0.5, &city, &region, &mut society);
+            if live.agents.iter().any(|a| a.activity == Activity::Chatting) {
+                saw_chat = true;
+            }
+        }
+        // Zero outdoor Working/errand citizens should be frozen with an empty path and >3.5s idle timer
+        let stuck_errands = live
+            .agents
+            .iter()
+            .filter(|a| {
+                a.activity == Activity::Working
+                    && a.inside_building.is_none()
+                    && a.cart_vendor_fixture.is_none()
+                    && a.path.is_empty()
+                    && a.station_timer > 3.5
+            })
+            .count();
+        assert_eq!(stuck_errands, 0, "found {stuck_errands} outdoor errand workers standing idle!");
+        assert!(saw_chat, "expected socially connected citizens to stop and chat face-to-face on the street");
     }
 }
