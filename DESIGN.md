@@ -119,6 +119,20 @@ Grounds exploration and lodging directly inside the physical 3D city without mod
 - **Named Streets, Organic Addresses & 3D Fingerposts**: Every road segment carries a real historical street name (*Northgate Avenue*, *Southbridge Avenue*, *Eastmarket Road*, *Westforge Road*, *Alder Lane*, *Copper Row*, etc.). Residences inherit the street name of the road they front while keeping organic, non-sequential historical build numbers. Physical 3D wooden directional **Fingerposts** stand at the Central Plaza, 4 Gates, and crossroads, accompanied by carved **street-name corner posts**.
 - **Landmark Directions & Fog-of-War Parchment Map**: Citizens answer **`Ask Directions`** queries in natural pre-industrial landmark terms (bearing, street name, gates/bridges, hanging trade emblem) and softly mark heard-of locations on your map. A hand-drawn **City Map** tab in `[J]` starts as a rough outline (Walls, 4 Gates, River, Plaza, Grand Avenues, Home Inn) and inks in streets, squares, and buildings only as you physically explore within ~22m — unlocking **Discovered Landmarks** for fast travel as you find them.
 
+### Stage 7 — Architectural Scale, Walkable Multi-Story Interiors & Multi-Floor Simulation
+Upgrades the city's architectural proportions and turns multi-story buildings into real, navigable vertical spaces for both players and NPCs:
+- **Hybrid Scale & Breathing City Layout**: Enlarges civic halls and workshops by ~30–45% (Keep `~20×18m`, Market Hall `~19×15m`, Archive/Guild Hall `~18×15m`, Taverns/Inns `~16×13m`, Workshops `~12–14.5m × 10–12m`, Houses `~8.2–11m × 7.6–10m`) and expands city walls (`82m → 108m`), inner ring (`56m → 74m`), ward squares, river channel, and outer boulevard proportionally. Single-story industrial workshops (`Smithy`, `Carpenter`) feature tall open timber-raftered ceilings (`4.6m`).
+- **Archetype-Tailored Multi-Story Layouts**:
+  - **Taverns / Inns**: Ground-floor taproom, hearth & bar plus a wooden staircase up to an **upstairs landing with walled guest bedrooms** — including **Room 1** (your physical rented bedroom with bed, lamp & trunk) and private neighboring guest rooms (`Room 2–3`).
+  - **Workshops**: Spacious ground-floor shopfront, craft bays & rear stock area, plus an upstairs **Master's Loft / living & storage quarters** on 2-story workshops.
+  - **Civic & Guild Halls** (`Keep`, `Market Hall`, `Grand Archive`, `Guild Hall`): Grand **double-height main naves** with walkable railed **mezzanine galleries** overlooking the floor below, plus upper council/scribe alcoves (and a 3rd-story Keep upper chamber).
+  - **Houses & Guardhouses**: Ground hearth/common room + staircase to upstairs family bedrooms or Watch Captain's office.
+- **Full Multi-Floor Navigation, Interior Doors & Upstairs Mysteries**:
+  - Walkable sloped staircases with stairwell floor cutouts, railed landings, and **floor-aware 3D collision** (so floors never interfere horizontally).
+  - Citizens carry floor/elevation state and climb staircases cleanly via stair waypoints to sleep upstairs at night, work in mezzanine galleries & offices, and tend workshop lofts.
+  - Upstairs rooms feature openable swinging interior doors (`[E]`) with brass room plates. Your Home Inn `Room 1` is freely accessible (resting `[E]` moves to your upstairs bed), while neighboring Inn rooms, upstairs shop lofts, and upper Watch/Guild offices enforce **Trespassing / Watch Suspicion**, and procedural mystery clues/hidden stashes can spawn upstairs.
+- **Indoor Camera & Exterior Culling**: Exterior doors continue culling entire multi-floor interiors beyond 30m; stepping indoors or climbing stairs smoothly tightens the 3rd-person camera behind the player and clamps below the current ceiling, with lit framed windows on every story.
+
 ---
 
 ## 4. Repository Layout

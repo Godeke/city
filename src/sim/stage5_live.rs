@@ -77,6 +77,8 @@ pub struct NpcAgent {
     pub target_yaw: Option<f32>,
     pub target_building: Option<usize>,
     pub inside_building: Option<usize>,
+    pub floor: u8,
+    pub target_floor: u8,
     pub activity: Activity,
     pub task_label: String,
     pub station_idx: Option<usize>,
@@ -448,8 +450,13 @@ impl LiveWorld {
                 )
             };
 
+            let init_floor = if let (Some(bid), Some(si)) = (inside_b, st_idx) {
+                city.buildings[bid].workstations.get(si).map(|st| st.floor).unwrap_or(0)
+            } else {
+                0
+            };
             let sy = if let Some(bid) = inside_b {
-                city.buildings[bid].ground_y + 0.14
+                city.buildings[bid].floor_y_base(init_floor)
             } else {
                 city.terrain_height(sx, sz)
             };
@@ -464,6 +471,8 @@ impl LiveWorld {
                 target_yaw: Some(syaw),
                 target_building: tb,
                 inside_building: inside_b,
+                floor: init_floor,
+                target_floor: init_floor,
                 activity: act,
                 task_label,
                 station_idx: st_idx,
@@ -578,16 +587,56 @@ impl LiveWorld {
         city: &City,
         citizen_name: &str,
     ) {
+        self.assign_route_floor(idx, goal_x, goal_z, 0, dest_building, city, citizen_name);
+    }
+
+    fn assign_route_floor(
+        &mut self,
+        idx: usize,
+        goal_x: f32,
+        goal_z: f32,
+        goal_floor: u8,
+        dest_building: Option<usize>,
+        city: &City,
+        citizen_name: &str,
+    ) {
         let mut route = VecDeque::new();
         let cur_x = self.agents[idx].x;
         let cur_z = self.agents[idx].z;
         let cur_in = self.agents[idx].inside_building;
+        let cur_fl = self.agents[idx].floor;
+        self.agents[idx].target_floor = goal_floor;
+
+        let push_stairs_path = |route: &mut VecDeque<(f32, f32)>, b: &crate::sim::stage3_city::Building, from_fl: u8, to_fl: u8| {
+            if from_fl == to_fl {
+                return;
+            }
+            if from_fl < to_fl {
+                for f in from_fl..to_fl {
+                    if let Some(st) = b.stair_for_transition(f, f + 1) {
+                        route.push_back(b.local_to_world(st.lx, st.z_bottom + 0.65));
+                        route.push_back(b.local_to_world(st.lx, st.z_top - 0.65));
+                    }
+                }
+            } else {
+                for f in (to_fl..from_fl).rev() {
+                    if let Some(st) = b.stair_for_transition(f, f + 1) {
+                        route.push_back(b.local_to_world(st.lx, st.z_top - 0.65));
+                        route.push_back(b.local_to_world(st.lx, st.z_bottom + 0.65));
+                    }
+                }
+            }
+        };
 
         if let (Some(in_bid), Some(dst_bid)) = (cur_in, dest_building) {
             if in_bid == dst_bid {
                 let b = &city.buildings[in_bid];
-                let aisle = b.local_to_world(0.0, 0.25);
-                route.push_back(aisle);
+                if cur_fl != goal_floor {
+                    push_stairs_path(&mut route, b, cur_fl, goal_floor);
+                } else if cur_fl == 0 {
+                    let aisle = b.local_to_world(0.0, 0.25);
+                    route.push_back(aisle);
+                }
                 route.push_back((goal_x, goal_z));
                 self.agents[idx].target_x = goal_x;
                 self.agents[idx].target_z = goal_z;
@@ -600,6 +649,9 @@ impl LiveWorld {
         let mut outdoor_start = (cur_x, cur_z);
         if let Some(in_bid) = cur_in {
             let b = &city.buildings[in_bid];
+            if cur_fl > 0 {
+                push_stairs_path(&mut route, b, cur_fl, 0);
+            }
             let thresh = b.local_to_world(0.0, b.depth * 0.5 - 0.6);
             route.push_back(thresh);
             route.push_back((b.door_x, b.door_z));
@@ -627,7 +679,7 @@ impl LiveWorld {
                 "unreachable_target".into(),
                 "reassigned_plaza",
             );
-            let (fx, fz) = pick_walkable_outdoor_spot(city, &mut self.rng, 10.0, 32.0);
+            let (fx, fz) = pick_walkable_outdoor_spot(city, &mut self.rng, 10.0, 42.0);
             if let Some(pts) = city.nav.find_path(outdoor_start.0, outdoor_start.1, fx, fz) {
                 for pt in pts {
                     route.push_back(pt);
@@ -637,6 +689,7 @@ impl LiveWorld {
             }
             self.agents[idx].target_x = fx;
             self.agents[idx].target_z = fz;
+            self.agents[idx].target_floor = 0;
             self.agents[idx].station_idx = None;
             self.agents[idx].path = route;
             self.agents[idx].stuck_timer = 0.0;
@@ -648,6 +701,9 @@ impl LiveWorld {
             let thresh = b.local_to_world(0.0, b.depth * 0.5 - 0.8);
             route.push_back((b.door_x, b.door_z));
             route.push_back(thresh);
+            if goal_floor > 0 {
+                push_stairs_path(&mut route, b, 0, goal_floor);
+            }
             route.push_back((goal_x, goal_z));
         }
 
@@ -913,20 +969,24 @@ impl LiveWorld {
                 }
             }
 
-            // Detect if player is inside a private residence or after-hours closed shop!
-            let inside_b = city
-                .buildings
-                .iter()
-                .find(|b| b.contains_world(p.x, p.z))
-                .map(|b| (b.id, b.kind));
+            // Floor-aware Trespassing: private homes, after-hours shops, upstairs lofts/offices, & neighbor Inn rooms!
+            let home_inn_id = wf.active_lodging_id();
+            let inside_b = city.buildings.iter().find(|b| b.contains_world(p.x, p.z));
             let after_hours = !(6.0..21.0).contains(&global_hour);
             let is_trespass = match inside_b {
-                Some((bid, BuildingKind::House | BuildingKind::Farmhouse)) => owned_cot != Some(bid),
-                Some((_, kind)) if kind.is_workplace() && kind != BuildingKind::Tavern => after_hours,
-                _ => false,
+                Some(b) => b.is_restricted_for_player(
+                    p.x,
+                    p.z,
+                    p.y,
+                    home_inn_id == Some(b.id),
+                    owned_cot == Some(b.id),
+                    after_hours,
+                ),
+                None => false,
             };
+            let is_mezz = inside_b.map(|b| b.upper_layout == "mezzanine").unwrap_or(false);
             p.trespassing = is_trespass;
-            p.trespass_building = if is_trespass { inside_b.map(|(id, _)| id) } else { None };
+            p.trespass_building = if is_trespass { inside_b.map(|b| b.id) } else { None };
 
             if is_trespass {
                 let detect_r = if p.sneaking { 5.2 } else { 10.5 };
@@ -937,6 +997,10 @@ impl LiveWorld {
                     let same_b = a.inside_building == p.trespass_building;
                     let is_guard = society.citizens[a.citizen_id].profession == Profession::Guard;
                     if !same_b && !is_guard {
+                        return false;
+                    }
+                    // Floor-aware sightline: solid ceilings block detection from another floor (except open mezzanines!)
+                    if same_b && !is_mezz && (a.y - p.y).abs() > 2.2 {
                         return false;
                     }
                     ((a.x - p.x).powi(2) + (a.z - p.z).powi(2)).sqrt() <= detect_r
@@ -1210,12 +1274,12 @@ impl LiveWorld {
 
                 match desired_act {
                     Activity::Patrolling => {
-                        let gates = [(0.0, -76.0), (76.0, 0.0), (0.0, 76.0), (-76.0, 0.0), (0.0, 12.0)];
+                        let gates = [(0.0, -100.0), (100.0, 0.0), (0.0, 100.0), (-100.0, 0.0), (0.0, 16.0)];
                         let g = gates[(cid + (global_hour as usize)) % gates.len()];
                         self.assign_route(idx, g.0, g.1, None, city, &citizen_name);
                     }
                     Activity::Strolling => {
-                        let (gx, gz) = pick_walkable_outdoor_spot(city, &mut self.rng, 10.0, 64.0);
+                        let (gx, gz) = pick_walkable_outdoor_spot(city, &mut self.rng, 12.0, 88.0);
                         self.agents[idx].station_timer = self.rng.range_f32(2.5, 5.5);
                         self.assign_route(idx, gx, gz, None, city, &citizen_name);
                     }
@@ -1273,30 +1337,35 @@ impl LiveWorld {
                     Activity::Sleeping | Activity::AtHome | Activity::FamilyDinner | Activity::VisitingFriend => {
                         if let Some(bid) = desired_bldg {
                             let b = &city.buildings[bid];
-                            let hw = (b.width * 0.5 - 1.05).max(0.8);
-                            let hd = (b.depth * 0.5 - 1.05).max(0.8);
+                            let hw = (b.width * 0.5 - 1.35).max(1.0);
+                            let hd = (b.depth * 0.5 - 1.35).max(1.0);
                             let k = (cid % 6) as f32;
-                            let (lx, lz, fyaw) = if desired_act == Activity::FamilyDinner && !b.workstations.is_empty() {
-                                // Gather around the household dining table / hearth together!
-                                let ox = -hw * 0.35 + ((k % 3.0) - 1.0) * 0.85;
-                                let oz: f32 = -0.15 + (if k < 3.0 { -0.7 } else { 0.8 });
+                            // Families sleep UPSTAIRS in 2-story houses!
+                            let goal_fl = if desired_act == Activity::Sleeping && b.floors >= 2 { 1 } else { 0 };
+                            let (lx, lz, fyaw) = if goal_fl >= 1 {
+                                let ox = (b.width * 0.22 + ((k % 2.0) - 0.5) * 1.1).clamp(0.8, hw);
+                                let oz = ((k % 3.0) - 1.0) * (hd * 0.45);
+                                (ox, oz, 0.0)
+                            } else if desired_act == Activity::FamilyDinner && !b.workstations.is_empty() {
+                                let ox = (0.6 + ((k % 3.0) - 1.0) * 0.95).clamp(-hw + 2.0, hw);
+                                let oz: f32 = -0.15 + (if k < 3.0 { -0.75 } else { 0.85 });
                                 (ox.clamp(-hw, hw), oz.clamp(-hd, hd), 0.0)
                             } else {
-                                let ox = ((k % 3.0) - 1.0) * hw * 0.55;
-                                let oz = (if k < 3.0 { -0.45 } else { 0.2 }) * hd;
+                                let ox = (0.5 + ((k % 3.0) - 1.0) * (hw * 0.4)).clamp(-hw + 2.0, hw);
+                                let oz = (if k < 3.0 { -0.4 } else { 0.25 }) * hd;
                                 (ox, oz, 0.0)
                             };
                             let (wx, wz) = b.local_to_world(lx, lz);
                             self.agents[idx].station_idx = Some(100 + (cid % 50));
                             self.agents[idx].target_yaw = Some(b.facing + fyaw);
                             self.agents[idx].task_label = match desired_act {
-                                Activity::Sleeping => "Sleeping at home".into(),
+                                Activity::Sleeping => if goal_fl >= 1 { "Sleeping upstairs at home".into() } else { "Sleeping at home".into() },
                                 Activity::FamilyDinner => format!("Sharing family dinner at {}", b.name),
                                 Activity::VisitingFriend => format!("Visiting friend at {}", b.name),
                                 _ => format!("Having breakfast at {}", b.name),
                             };
                             self.agents[idx].station_timer = self.rng.range_f32(8.0, 15.0);
-                            self.assign_route(idx, wx, wz, Some(bid), city, &citizen_name);
+                            self.assign_route_floor(idx, wx, wz, goal_fl, Some(bid), city, &citizen_name);
                         }
                     }
                     Activity::MarketShopping => {
@@ -1326,7 +1395,7 @@ impl LiveWorld {
                                     st.label.clone()
                                 };
                                 self.agents[idx].station_timer = self.rng.range_f32(7.0, 14.0);
-                                self.assign_route(idx, wx, wz, Some(bid), city, &citizen_name);
+                                self.assign_route_floor(idx, wx, wz, st.floor, Some(bid), city, &citizen_name);
                             } else if desired_act == Activity::Working {
                                 // Overflow worker: dispatch a real indoor-to-indoor haul OR indoor courier delivery!
                                 if let Some(order) = self.economy.find_hauling_order(city) {
@@ -1668,7 +1737,7 @@ impl LiveWorld {
                                             self.agents[idx].target_yaw = Some(wb.facing + st.face_yaw);
                                             self.agents[idx].task_label = st.label.clone();
                                             self.agents[idx].station_timer = self.rng.range_f32(8.0, 14.0);
-                                            self.assign_route(idx, wx, wz, Some(my_work), city, &citizen_name);
+                                            self.assign_route_floor(idx, wx, wz, st.floor, Some(my_work), city, &citizen_name);
                                         } else if let Some(order) = self.economy.find_hauling_order(city) {
                                             let src_id = order.source_building;
                                             let src_name = city.buildings[src_id].name.clone();
@@ -1712,7 +1781,7 @@ impl LiveWorld {
                                                     self.agents[idx].station_idx = Some(next_s);
                                                     self.agents[idx].target_yaw = Some(b.facing + st.face_yaw);
                                                     self.agents[idx].task_label = st.label.clone();
-                                                    self.assign_route(idx, wx, wz, Some(bid), city, &citizen_name);
+                                                    self.assign_route_floor(idx, wx, wz, st.floor, Some(bid), city, &citizen_name);
                                                 }
                                             }
                                         }
@@ -1810,7 +1879,7 @@ impl LiveWorld {
                         }
                     }
                     Activity::Patrolling => {
-                        let gates = [(0.0, -76.0), (76.0, 0.0), (0.0, 76.0), (-76.0, 0.0), (0.0, 12.0)];
+                        let gates = [(0.0, -100.0), (100.0, 0.0), (0.0, 100.0), (-100.0, 0.0), (0.0, 16.0)];
                         let g = *self.rng.choose(&gates).unwrap();
                         self.assign_route(idx, g.0, g.1, None, city, &citizen_name);
                     }
@@ -1856,7 +1925,7 @@ impl LiveWorld {
                 }
             }
 
-            // Track indoor building occupancy cleanly
+            // Track indoor building occupancy & smooth multi-floor stair climbing elevation!
             let mut in_b = None;
             if self.agents[idx].station_idx.is_some() {
                 if let Some(tb) = self.agents[idx].target_building {
@@ -1866,14 +1935,34 @@ impl LiveWorld {
                 }
             }
             self.agents[idx].inside_building = in_b;
-            self.agents[idx].y = if let Some(bid) = in_b {
-                city.buildings[bid].ground_y + 0.14
+            if let Some(bid) = in_b {
+                let b = &city.buildings[bid];
+                let (lx, lz) = b.world_to_local(self.agents[idx].x, self.agents[idx].z);
+                let mut fl = self.agents[idx].floor;
+                let tfl = self.agents[idx].target_floor;
+                // Update NPC floor cleanly as they climb/descend stairs!
+                for st in &b.stairs {
+                    if (lx - st.lx).abs() <= st.width * 0.65 && lz >= st.z_top - 0.8 && lz <= st.z_bottom + 0.8 {
+                        let mid_z = (st.z_bottom + st.z_top) * 0.5;
+                        if fl == st.from_floor && tfl > fl && lz < mid_z {
+                            fl = st.from_floor + 1;
+                        } else if fl == st.from_floor + 1 && tfl < fl && lz > mid_z {
+                            fl = st.from_floor;
+                        }
+                    }
+                }
+                if self.agents[idx].path.is_empty() && self.agents[idx].target_building == Some(bid) {
+                    fl = tfl.min(b.floors.saturating_sub(1));
+                }
+                self.agents[idx].floor = fl;
+                self.agents[idx].y = b.elevation_inside(self.agents[idx].x, self.agents[idx].z, fl);
             } else {
-                city.terrain_height(self.agents[idx].x, self.agents[idx].z)
-            };
+                self.agents[idx].floor = 0;
+                self.agents[idx].y = city.terrain_height(self.agents[idx].x, self.agents[idx].z);
+            }
         }
 
-        // Pairwise NPC personal-space separation via 2m spatial grid
+        // Pairwise NPC personal-space separation via 2m spatial grid (floor-aware!)
         let min_sep = 1.05f32;
         let min_sep2 = min_sep * min_sep;
         let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
@@ -1885,6 +1974,7 @@ impl LiveWorld {
         let mut push = vec![(0.0f32, 0.0f32); n_agents];
         for i in 0..n_agents {
             let ax = self.agents[i].x;
+            let ay = self.agents[i].y;
             let az = self.agents[i].z;
             let cx = (ax * 0.5).floor() as i32;
             let cz = (az * 0.5).floor() as i32;
@@ -1893,6 +1983,10 @@ impl LiveWorld {
                     if let Some(bucket) = grid.get(&(cx + dx_c, cz + dz_c)) {
                         for &j in bucket {
                             if j <= i {
+                                continue;
+                            }
+                            // Never push NPCs standing on different floors!
+                            if (self.agents[j].y - ay).abs() > 1.8 {
                                 continue;
                             }
                             let dx = self.agents[j].x - ax;
@@ -1919,8 +2013,8 @@ impl LiveWorld {
         }
         for i in 0..n_agents {
             if push[i].0 != 0.0 || push[i].1 != 0.0 {
-                let cand_x = (self.agents[i].x + push[i].0).clamp(-210.0, 210.0);
-                let cand_z = (self.agents[i].z + push[i].1).clamp(-210.0, 210.0);
+                let cand_x = (self.agents[i].x + push[i].0).clamp(-250.0, 250.0);
+                let cand_z = (self.agents[i].z + push[i].1).clamp(-250.0, 250.0);
                 if let Some(bid) = self.agents[i].inside_building {
                     let b = &city.buildings[bid];
                     let dx = cand_x - b.x;
@@ -2523,7 +2617,11 @@ impl LiveWorld {
         let mut place_name = "your rented bed".to_string();
         if let Some(lid) = wf.active_lodging_id() {
             let b = &city.buildings[lid];
-            place_name = format!("your rented bed at {}", b.name);
+            place_name = if b.kind == BuildingKind::Tavern && b.floors >= 2 {
+                format!("your upstairs rented bed (Room 1) at {}", b.name)
+            } else {
+                format!("your rented bed at {}", b.name)
+            };
             let near = b.contains_world(px, pz) || ((b.door_x - px).powi(2) + (b.door_z - pz).powi(2)).sqrt() <= 10.0;
             if !near {
                 return Err(format!(

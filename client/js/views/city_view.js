@@ -68,6 +68,9 @@ export class CityView {
     this.obbColliders = [];             // { cx, cz, hx, hz, cos, sin, br }
     this.circleColliders = [];          // { cx, cz, r }
     this.currentBuilding = null;
+    this.playerFloor = 0;
+    this.onStaircase = false;
+    this._smoothCamDist = 7.4;
     this.nearestInteract = null;
     this.minuteOfDay = 540;
 
@@ -89,7 +92,7 @@ export class CityView {
     this.playerMesh.position.copy(this.playerPos);
   }
 
-  makeObb(cx, cz, width, depth, rotY) {
+  makeObb(cx, cz, width, depth, rotY, floor = -1) {
     const hx = width * 0.5;
     const hz = depth * 0.5;
     return {
@@ -100,18 +103,72 @@ export class CityView {
       cos: Math.cos(rotY),
       sin: Math.sin(rotY),
       br: Math.hypot(hx, hz) + 0.8,
+      floor, // -1 = all floors (exterior wall/prop), 0/1/2 = specific interior story
     };
   }
 
   addObbCollider(cx, cz, width, depth, rotY) {
-    this.obbColliders.push(this.makeObb(cx, cz, width, depth, rotY));
+    this.obbColliders.push(this.makeObb(cx, cz, width, depth, rotY, -1));
   }
 
   addCircleCollider(cx, cz, r) {
     this.circleColliders.push({ cx, cz, r });
   }
 
-  walkableHeight(x, z) {
+  findBuildingAt(x, z) {
+    for (const b of this.city.buildings) {
+      const dx = x - b.x;
+      const dz = z - b.z;
+      if (Math.abs(dx) > b.w && Math.abs(dz) > b.d) continue;
+      const cos = Math.cos(b.facing);
+      const sin = Math.sin(b.facing);
+      const lx = dx * cos - dz * sin;
+      const lz = dx * sin + dz * cos;
+      if (Math.abs(lx) < b.w * 0.48 && Math.abs(lz) < b.d * 0.48) {
+        return { b, lx, lz };
+      }
+    }
+    return null;
+  }
+
+  walkableHeight(x, z, curY = this.playerPos.y) {
+    const hit = this.findBuildingAt(x, z);
+    if (hit) {
+      const { b, lx, lz } = hit;
+      const base0 = b.y + 0.14;
+      const relY = curY - base0;
+      const stairs = b.stairs || [];
+      for (const st of stairs) {
+        if (
+          Math.abs(lx - st.x) <= st.w * 0.58
+          && lz >= st.zt - 0.28
+          && lz <= st.zb + 0.28
+          && relY >= st.from * b.fh - 0.9
+          && relY <= (st.from + 1) * b.fh + 0.9
+        ) {
+          const span = Math.max(0.5, st.zb - st.zt);
+          const t = Math.max(0, Math.min(1, (st.zb - lz) / span));
+          this.onStaircase = true;
+          this.playerFloor = Math.round(st.from + t);
+          return base0 + (st.from + t) * b.fh;
+        }
+      }
+      this.onStaircase = false;
+      let fl = Math.max(0, Math.min((b.floors || 1) - 1, Math.round(relY / b.fh)));
+      // Safety: if standing over an open mezzanine atrium hole on Floor 1, settle gently to ground floor
+      if (fl === 1 && b.upper_layout === 'mezzanine') {
+        const galW = 3.1;
+        if (Math.abs(lx) < b.w * 0.5 - galW && Math.abs(lz) < b.d * 0.5 - galW) {
+          fl = 0;
+        }
+      }
+      this.playerFloor = fl;
+      return base0 + fl * b.fh;
+    }
+
+    this.onStaircase = false;
+    this.playerFloor = 0;
+
     // Stone bridge deck across river on South Avenue
     if (this.city.has_river && Math.abs(x) <= 4.7) {
       const dist = Math.abs(z - this.city.river_z_offset);
@@ -121,11 +178,7 @@ export class CityView {
         return Math.max(base, base + (0.76 - base) * ramp);
       }
     }
-    const base = this.terrainHeight(x, z);
-    if (this.currentBuilding) {
-      return Math.max(base, this.currentBuilding.y + 0.14);
-    }
-    return base;
+    return this.terrainHeight(x, z);
   }
 
   resolveSingleObb(px, pz, b, radius) {
@@ -162,9 +215,18 @@ export class CityView {
     };
   }
 
-  resolveCollisions(x, z, radius = 0.42, includeInteriors = true) {
-    let px = Math.max(-210, Math.min(210, x));
-    let pz = Math.max(-210, Math.min(210, z));
+  resolveCollisions(x, z, radius = 0.42, includeInteriors = true, curY = this.playerPos.y) {
+    let px = Math.max(-250, Math.min(250, x));
+    let pz = Math.max(-250, Math.min(250, z));
+
+    const inHit = this.findBuildingAt(px, pz);
+    const curFloor = inHit
+      ? Math.max(0, Math.min((inHit.b.floors || 1) - 1, Math.round((curY - (inHit.b.y + 0.14)) / inHit.b.fh)))
+      : 0;
+    // Remember if we started this frame walking on an upper story inside a building so we strictly contain within exterior walls!
+    const walkingStep = Math.hypot(px - this.playerPos.x, pz - this.playerPos.z) < 4.5;
+    const prevHit = walkingStep ? this.findBuildingAt(this.playerPos.x, this.playerPos.z) : null;
+    const lockInsideUpper = (prevHit && this.playerFloor >= 1) ? prevHit.b : (inHit && curFloor >= 1 ? inHit.b : null);
 
     for (let iter = 0; iter < 3; iter++) {
       for (const b of this.obbColliders) {
@@ -172,21 +234,33 @@ export class CityView {
         if (hit) { px = hit.x; pz = hit.z; }
       }
 
-      // Closed doors block entry until opened!
-      for (const [bid, obb] of this.doorColliders.entries()) {
-        const bldg = this.buildingById.get(bid);
-        if (bldg && !bldg._doorOpen) {
-          const hit = this.resolveSingleObb(px, pz, obb, radius);
-          if (hit) { px = hit.x; pz = hit.z; }
+      // Closed exterior doors block entry on Floor 0 until opened!
+      if (curFloor === 0) {
+        for (const [bid, obb] of this.doorColliders.entries()) {
+          const bldg = this.buildingById.get(bid);
+          if (bldg && !bldg._doorOpen) {
+            const hit = this.resolveSingleObb(px, pz, obb, radius);
+            if (hit) { px = hit.x; pz = hit.z; }
+          }
         }
       }
 
-      // Active interior workspace/furniture colliders (tables, chairs, looms, forges, ovens, counters...)
+      // Floor-aware active interior colliders (furniture, partition walls, railings, closed interior doors!)
       if (includeInteriors) {
-        for (const list of this.interiorColliders.values()) {
+        for (const [bid, list] of this.interiorColliders.entries()) {
+          const bldg = this.buildingById.get(bid);
           for (const obb of list) {
+            if (obb.floor >= 0 && obb.floor !== curFloor) continue;
             const hit = this.resolveSingleObb(px, pz, obb, radius);
             if (hit) { px = hit.x; pz = hit.z; }
+          }
+          if (bldg && bldg._interiorDoors) {
+            for (const idr of bldg._interiorDoors) {
+              if (!idr.open && idr.floor === curFloor) {
+                const hit = this.resolveSingleObb(px, pz, idr.obb, radius);
+                if (hit) { px = hit.x; pz = hit.z; }
+              }
+            }
           }
         }
       }
@@ -207,19 +281,34 @@ export class CityView {
 
       // Riverbank barrier (allow crossing cleanly across the South Avenue stone bridge)
       if (this.city.has_river && Math.abs(px) > 4.2) {
-        const rz = this.city.river_z_offset + Math.sin(px * 0.022) * 14.0;
+        const rz = this.city.river_z_offset + Math.sin(px * 0.018) * 14.0;
         const dz = pz - rz;
         if (Math.abs(dz) < 9.2) {
           pz = rz + (dz >= 0 ? 9.2 : -9.2);
         }
       }
+
+      // Upper-story exterior containment: never allow passing through upper-floor exterior walls (e.g. above ground doorway)!
+      if (lockInsideUpper) {
+        const b = lockInsideUpper;
+        const dx = px - b.x;
+        const dz = pz - b.z;
+        const bCos = Math.cos(b.facing);
+        const bSin = Math.sin(b.facing);
+        const maxLx = Math.max(0.5, b.w * 0.5 - 0.36 - radius);
+        const maxLz = Math.max(0.5, b.d * 0.5 - 0.36 - radius);
+        const lx = Math.max(-maxLx, Math.min(maxLx, dx * bCos - dz * bSin));
+        const lz = Math.max(-maxLz, Math.min(maxLz, dx * bSin + dz * bCos));
+        px = b.x + lx * bCos + lz * bSin;
+        pz = b.z - lx * bSin + lz * bCos;
+      }
     }
-    return { x: Math.max(-210, Math.min(210, px)), z: Math.max(-210, Math.min(210, pz)) };
+    return { x: Math.max(-250, Math.min(250, px)), z: Math.max(-250, Math.min(250, pz)) };
   }
 
   terrainHeight(x, z) {
     if (this.city.has_river) {
-      const rz = this.city.river_z_offset + Math.sin(x * 0.022) * 14.0;
+      const rz = this.city.river_z_offset + Math.sin(x * 0.018) * 14.0;
       const dist = Math.abs(z - rz);
       if (dist < 11.0) {
         const t = Math.min(1, dist / 11.0);
@@ -227,8 +316,8 @@ export class CityView {
       }
     }
     const r = Math.hypot(x, z);
-    const core = r < 45 ? 1.4 * Math.pow(1 - r / 45, 2) : 0;
-    const outer = r > 140 ? Math.min(1, (r - 140) / 80) * 3.5 * (Math.sin(x * 0.025) * Math.cos(z * 0.025) + 0.5) : 0;
+    const core = r < 58 ? 1.4 * Math.pow(1 - r / 58, 2) : 0;
+    const outer = r > 175 ? Math.min(1, (r - 175) / 80) * 3.5 * (Math.sin(x * 0.022) * Math.cos(z * 0.022) + 0.5) : 0;
     return core + outer;
   }
 
@@ -241,8 +330,8 @@ export class CityView {
   }
 
   buildTerrainAndRiver() {
-    const segs = 88;
-    const size = 460;
+    const segs = 104;
+    const size = 560;
     const geo = new THREE.PlaneGeometry(size, size, segs, segs);
     geo.rotateX(-Math.PI / 2);
     const pos = geo.attributes.position;
@@ -257,9 +346,9 @@ export class CityView {
       let c = [0.34, 0.48, 0.25]; // meadow grass
       if (y < -0.15) {
         c = [0.32, 0.30, 0.24]; // riverbed
-      } else if (r < 84) {
+      } else if (r < 110) {
         c = [0.46, 0.44, 0.37]; // compacted cobble/earth inside walls
-      } else if (r < 146) {
+      } else if (r < 185) {
         c = [0.39, 0.46, 0.29]; // outer ward greens
       }
       cols[i * 3] = c[0];
@@ -267,7 +356,7 @@ export class CityView {
       cols[i * 3 + 2] = c[2];
     }
     geo.setAttribute('color', new THREE.BufferAttribute(cols, 3));
-    scalePlaneUVs(geo, 42, 42);
+    scalePlaneUVs(geo, 52, 52);
     geo.computeVertexNormals();
     const ground = new THREE.Mesh(
       geo,
@@ -283,13 +372,13 @@ export class CityView {
 
     // River water ribbon & South Avenue Stone Bridge
     if (this.city.has_river) {
-      const waterGeo = new THREE.PlaneGeometry(460, 26, 48, 2);
+      const waterGeo = new THREE.PlaneGeometry(560, 26, 56, 2);
       waterGeo.rotateX(-Math.PI / 2);
       const wp = waterGeo.attributes.position;
       for (let i = 0; i < wp.count; i++) {
         const x = wp.getX(i);
         const zOff = wp.getZ(i);
-        const rz = this.city.river_z_offset + Math.sin(x * 0.022) * 14.0;
+        const rz = this.city.river_z_offset + Math.sin(x * 0.018) * 14.0;
         wp.setZ(i, rz + zOff);
       }
       waterGeo.computeVertexNormals();
@@ -302,7 +391,7 @@ export class CityView {
 
       // Stone bridge on main South Avenue (x=0)
       const bz = this.city.river_z_offset;
-      const bridgeGeo = scaleBoxUVs(new THREE.BoxGeometry(9.2, 0.7, 25), 9.2, 0.7, 25, 3.2);
+      const bridgeGeo = scaleBoxUVs(new THREE.BoxGeometry(9.4, 0.7, 25), 9.4, 0.7, 25, 3.2);
       const bridge = new THREE.Mesh(
         bridgeGeo,
         new THREE.MeshStandardMaterial({
@@ -318,20 +407,20 @@ export class CityView {
     }
 
     // Central cobblestone plaza (terrain-conforming disc so its rim hugs the core hill!)
-    const plazaGeo = new THREE.PlaneGeometry(32, 32, 16, 16);
+    const plazaGeo = new THREE.PlaneGeometry(40, 40, 16, 16);
     plazaGeo.rotateX(-Math.PI / 2);
     const pp = plazaGeo.attributes.position;
     for (let i = 0; i < pp.count; i++) {
       const vx = pp.getX(i);
       const vz = pp.getZ(i);
       const r = Math.hypot(vx, vz);
-      if (r > 16) {
-        pp.setX(i, (vx / r) * 16);
-        pp.setZ(i, (vz / r) * 16);
+      if (r > 20) {
+        pp.setX(i, (vx / r) * 20);
+        pp.setZ(i, (vz / r) * 20);
       }
       pp.setY(i, this.terrainHeight(pp.getX(i), pp.getZ(i)) + 0.06);
     }
-    scalePlaneUVs(plazaGeo, 9.5, 9.5);
+    scalePlaneUVs(plazaGeo, 11.5, 11.5);
     plazaGeo.computeVertexNormals();
     const plaza = new THREE.Mesh(
       plazaGeo,
@@ -722,37 +811,91 @@ export class CityView {
       b._doorAngle = 0;
       b._doorCloseTimer = 0;
       b._alwaysOpen = isRuin;
+      b._interiorDoors = [];
       this.buildingById.set(b.id, b);
 
-      // Ground ceiling slab
+      // Helper: framed warm backlit casement window visible from both outside and inside!
+      const addWindow = (wx, wy, wz, rotY = 0) => {
+        const wg = new THREE.Group();
+        const pane = new THREE.Mesh(new THREE.BoxGeometry(1.0, 1.2, 0.44), windowMat);
+        const frameTop = new THREE.Mesh(new THREE.BoxGeometry(1.18, 0.12, 0.48), timberMat);
+        frameTop.position.y = 0.62;
+        const frameBot = new THREE.Mesh(new THREE.BoxGeometry(1.18, 0.12, 0.48), timberMat);
+        frameBot.position.y = -0.62;
+        const mullV = new THREE.Mesh(new THREE.BoxGeometry(0.08, 1.2, 0.47), timberMat);
+        const mullH = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.08, 0.47), timberMat);
+        wg.add(pane, frameTop, frameBot, mullV, mullH);
+        wg.position.set(wx, wy, wz);
+        wg.rotation.y = rotY;
+        grp.add(wg);
+      };
+
+      // Ground floor side & front windows
       if (!isRuin) {
-        const ceil = new THREE.Mesh(new THREE.BoxGeometry(w - 0.1, 0.18, d - 0.1), timberMat);
-        ceil.position.y = fh;
-        grp.add(ceil);
+        const gWinY = Math.min(2.05, fh * 0.56);
+        if (w >= 9.0) {
+          addWindow(-w * 0.34, gWinY, d * 0.5 - wallThick * 0.5, 0);
+          addWindow(w * 0.34, gWinY, d * 0.5 - wallThick * 0.5, 0);
+        }
+        addWindow(-w * 0.5 + wallThick * 0.5, gWinY, 0, Math.PI / 2);
+        addWindow(w * 0.5 - wallThick * 0.5, gWinY, 0, Math.PI / 2);
       }
 
-      // Upper floors (Era-layered half-timber overhang!)
+      // HOLLOW Multi-Story Upper Exterior Walls (truly walkable inside Floors 1 & 2!)
       let topY = gHeight;
       if (!isRuin && b.floors > 1) {
         const upperH = (b.floors - 1) * fh;
-        const overhang = b.rebuilt_era ? 0.45 : 0.2;
-        const uw = w + overhang;
-        const ud = d + overhang;
-        const upperGeo = scaleBoxUVs(new THREE.BoxGeometry(uw, upperH, ud), uw, upperH, ud, 3.2);
-        const upperBox = new THREE.Mesh(upperGeo, upperMat);
-        upperBox.position.y = fh + upperH * 0.5;
-        grp.add(upperBox);
+        const ucY = fh + upperH * 0.5;
+        // 4 separate hollow upper exterior walls matching ground footprint
+        const uBack = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(w, upperH, wallThick), w, upperH, wallThick, tileW), upperMat);
+        uBack.position.set(0, ucY, -d * 0.5 + wallThick * 0.5);
+        const uFront = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(w, upperH, wallThick), w, upperH, wallThick, tileW), upperMat);
+        uFront.position.set(0, ucY, d * 0.5 - wallThick * 0.5);
+        const uLeft = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(wallThick, upperH, d), wallThick, upperH, d, tileW), upperMat);
+        uLeft.position.set(-w * 0.5 + wallThick * 0.5, ucY, 0);
+        const uRight = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(wallThick, upperH, d), wallThick, upperH, d, tileW), upperMat);
+        uRight.position.set(w * 0.5 - wallThick * 0.5, ucY, 0);
+        grp.add(uBack, uFront, uLeft, uRight);
 
-        const winGeo = new THREE.BoxGeometry(0.95, 1.15, 0.14);
+        // Hollow timber cornice belt frame using 4 strips so it never seals off the interior!
+        const bFront = new THREE.Mesh(new THREE.BoxGeometry(w + 0.34, 0.24, 0.28), timberMat);
+        bFront.position.set(0, fh, d * 0.5 + 0.04);
+        const bBack = bFront.clone();
+        bBack.position.z = -d * 0.5 - 0.04;
+        const bLeft = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.24, d + 0.34), timberMat);
+        bLeft.position.set(-w * 0.5 - 0.04, fh, 0);
+        const bRight = bLeft.clone();
+        bRight.position.x = w * 0.5 + 0.04;
+        grp.add(bFront, bBack, bLeft, bRight);
+
+        // Framed windows on every upper floor (front, back & sides!)
         for (let fl = 1; fl < b.floors; fl++) {
-          const wy = fl * fh + fh * 0.5;
+          const wy = fl * fh + fh * 0.54;
           for (const wx of [-w * 0.28, w * 0.28]) {
-            const win = new THREE.Mesh(winGeo, windowMat);
-            win.position.set(wx, wy, ud * 0.5 + 0.04);
-            grp.add(win);
+            addWindow(wx, wy, d * 0.5 - wallThick * 0.5, 0);
+            addWindow(wx, wy, -d * 0.5 + wallThick * 0.5, 0);
+          }
+          for (const wz of [-d * 0.24, d * 0.24]) {
+            addWindow(-w * 0.5 + wallThick * 0.5, wy, wz, Math.PI / 2);
+            addWindow(w * 0.5 - wallThick * 0.5, wy, wz, Math.PI / 2);
           }
         }
         topY = fh * b.floors;
+      }
+
+      // Top roof ceiling slab closing the uppermost story cleanly underneath the roof
+      if (!isRuin) {
+        const topCeil = new THREE.Mesh(new THREE.BoxGeometry(w - 0.1, 0.2, d - 0.1), timberMat);
+        topCeil.position.y = topY;
+        grp.add(topCeil);
+        // Exposed timber rafters inside tall 1-story industrial workshops (Smithy, Carpenter)
+        if (b.floors === 1 && fh >= 4.2) {
+          for (let rz = -d * 0.32; rz <= d * 0.33; rz += d * 0.32) {
+            const beam = new THREE.Mesh(new THREE.BoxGeometry(w - 0.5, 0.24, 0.22), timberMat);
+            beam.position.set(0, topY - 0.45, rz);
+            grp.add(beam);
+          }
+        }
       }
 
       // Pitched Shingled Roof (or Crenellations for Keep/Guardhouse; open broken top for Ruins)
@@ -809,28 +952,315 @@ export class CityView {
     }
   }
 
+  makeRoomPlateSprite(text, restricted = false) {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 48;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = restricted ? '#3a221d' : '#2a2216';
+    ctx.fillRect(4, 4, 248, 40);
+    ctx.strokeStyle = restricted ? '#c46a52' : '#d4a853';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(6, 6, 244, 36);
+    ctx.fillStyle = restricted ? '#ffd5c4' : '#f5dca0';
+    ctx.font = 'bold 17px Georgia, serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text.slice(0, 24), 128, 24);
+    const tex = new THREE.CanvasTexture(canvas);
+    const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: true });
+    const sp = new THREE.Sprite(mat);
+    sp.scale.set(1.35, 0.26, 1);
+    return sp;
+  }
+
   ensureInteriorLoaded(b) {
     if (this.buildingInteriors.has(b.id)) return;
     const ig = new THREE.Group();
     const colliders = [];
+    const interiorDoors = [];
     const bCos = Math.cos(b.facing);
     const bSin = Math.sin(b.facing);
+    const addLocalObb = (lx, lz, pw, pd, rotLocal = 0, floor = 0) => {
+      const wx = b.x + lx * bCos + lz * bSin;
+      const wz = b.z - lx * bSin + lz * bCos;
+      colliders.push(this.makeObb(wx, wz, pw, pd, b.facing + rotLocal, floor));
+    };
 
-    for (const p of b.props) {
-      ig.add(buildPropMesh(p));
-      if (p.s !== false) {
-        // Transform local prop center & rotation into world-space solid OBB collider
-        const wx = b.x + p.x * bCos + p.z * bSin;
-        const wz = b.z - p.x * bSin + p.z * bCos;
-        colliders.push(this.makeObb(wx, wz, p.w || 0.9, p.d || 0.9, b.facing + (p.r || 0)));
+    const plankMat = new THREE.MeshStandardMaterial({
+      color: 0xa48058,
+      map: this.tex.floorPlanks.map,
+      bumpMap: this.tex.floorPlanks.bumpMap,
+      bumpScale: 0.035,
+      roughness: 0.88,
+    });
+    const timberMat = new THREE.MeshStandardMaterial({
+      color: 0x5c4028,
+      map: this.tex.woodWall.map,
+      bumpMap: this.tex.woodWall.bumpMap,
+      bumpScale: 0.035,
+      roughness: 0.88,
+    });
+    const plasterMat = new THREE.MeshStandardMaterial({
+      color: 0xd8cdb8,
+      map: this.tex.halfTimber.map,
+      bumpMap: this.tex.halfTimber.bumpMap,
+      bumpScale: 0.03,
+      roughness: 0.9,
+    });
+    const iDoorMat = new THREE.MeshStandardMaterial({
+      color: 0x7a5030,
+      map: this.tex.doorPlanks.map,
+      bumpMap: this.tex.doorPlanks.bumpMap,
+      bumpScale: 0.035,
+      roughness: 0.85,
+    });
+    const brassMat = new THREE.MeshStandardMaterial({ color: 0xd9ad50, metalness: 0.6, roughness: 0.35 });
+
+    const addSlab = (cx, yTop, cz, sw, sd) => {
+      if (sw <= 0.1 || sd <= 0.1) return;
+      const m = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(sw, 0.22, sd), sw, 0.22, sd, 2.4), plankMat);
+      m.position.set(cx, yTop - 0.11, cz);
+      ig.add(m);
+    };
+    const addRailing = (x1, z1, x2, z2, floorIdx) => {
+      const dx = x2 - x1;
+      const dz = z2 - z1;
+      const len = Math.hypot(dx, dz);
+      if (len < 0.2) return;
+      const yBase = floorIdx * b.fh + 0.14;
+      const ang = Math.atan2(dx, dz);
+      const mx = (x1 + x2) * 0.5;
+      const mz = (z1 + z2) * 0.5;
+      const rail = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.1, len), timberMat);
+      rail.position.set(mx, yBase + 0.95, mz);
+      rail.rotation.y = ang;
+      ig.add(rail);
+      const midRail = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.06, len), timberMat);
+      midRail.position.set(mx, yBase + 0.5, mz);
+      midRail.rotation.y = ang;
+      ig.add(midRail);
+      const posts = Math.max(2, Math.ceil(len / 1.2) + 1);
+      for (let i = 0; i < posts; i++) {
+        const t = i / (posts - 1);
+        const post = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.98, 0.11), timberMat);
+        post.position.set(x1 + dx * t, yBase + 0.49, z1 + dz * t);
+        ig.add(post);
+      }
+      addLocalObb(mx, mz, 0.18, len, ang, floorIdx);
+    };
+
+    // 1. Upper Floor Decks (Mezzanine Gallery OR Stairwell-Cutout Upper Floors!)
+    if (b.kind !== 'Historic Ruin' && b.floors > 1) {
+      // Solid upper-story front-wall colliders sealing the ground-floor doorway opening on Floors 1 & 2!
+      for (let fl = 1; fl < b.floors; fl++) {
+        addLocalObb(0, b.d * 0.5 - 0.17, 2.3, 0.38, 0, fl);
+      }
+      const innerW = b.w - 0.68;
+      const innerD = b.d - 0.68;
+      const y1 = b.fh + 0.14;
+
+      if (b.upper_layout === 'mezzanine') {
+        // Grand Double-Height Hall with Perimeter Mezzanine Gallery (Floor 1) + Atrium Railings!
+        const galW = 3.1;
+        const ax = innerW * 0.5 - galW;
+        const az = innerD * 0.5 - galW;
+        // Back & Front strips full width
+        addSlab(0, y1, -innerD * 0.5 + galW * 0.5, innerW, galW);
+        addSlab(0, y1, innerD * 0.5 - galW * 0.5, innerW, galW);
+        // Left & Right strips between front & back (leaving stairwell opening on left if needed!)
+        const st0 = (b.stairs || []).find((s) => s.from === 0);
+        if (st0) {
+          // Left mezzanine landing bridge between back gallery edge and stair top (flush zero-gap arrival!)
+          const backEdgeZ = -innerD * 0.5 + galW;
+          if (st0.zt > backEdgeZ + 0.05) {
+            const bridgeD = st0.zt - backEdgeZ;
+            addSlab(-innerW * 0.5 + galW * 0.5, y1, backEdgeZ + bridgeD * 0.5, galW, bridgeD);
+          }
+          // Left mezzanine front strip between stair bottom and front gallery edge
+          const frontEdgeZ = innerD * 0.5 - galW;
+          if (frontEdgeZ > st0.zb + 0.35 + 0.05) {
+            const leftMidD = frontEdgeZ - (st0.zb + 0.35);
+            addSlab(-innerW * 0.5 + galW * 0.5, y1, (st0.zb + 0.35) + leftMidD * 0.5, galW, leftMidD);
+          }
+          // Inner handrail along stairwell edge on Floor 1
+          addRailing(st0.x + st0.w * 0.5 + 0.08, st0.zt, st0.x + st0.w * 0.5 + 0.08, st0.zb + 0.35, 1);
+        } else {
+          addSlab(-innerW * 0.5 + galW * 0.5, y1, 0, galW, az * 2);
+        }
+        addSlab(innerW * 0.5 - galW * 0.5, y1, 0, galW, az * 2);
+
+        // Atrium perimeter wooden balustrades overlooking the grand hall below!
+        if (ax > 0.5 && az > 0.5) {
+          addRailing(-ax, -az, ax, -az, 1); // back atrium rail
+          addRailing(-ax, az, ax, az, 1);   // front atrium rail
+          addRailing(ax, -az, ax, az, 1);   // right atrium rail
+          if (!st0) {
+            addRailing(-ax, -az, -ax, az, 1);
+          } else {
+            addRailing(-ax, st0.zb + 0.35, -ax, az, 1);
+          }
+        }
+      } else {
+        // Full Floor 1 deck with exact rectangular stairwell cutout above b.stairs[0]!
+        const st0 = (b.stairs || []).find((s) => s.from === 0);
+        if (st0) {
+          const cutXMax = st0.x + st0.w * 0.5 + 0.12;
+          const cutZMin = st0.zt;
+          const cutZMax = st0.zb + 0.35;
+          // Right main slab spanning full depth [cutXMax .. +innerW/2]
+          const rW = innerW * 0.5 - cutXMax;
+          addSlab(cutXMax + rW * 0.5, y1, 0, rW, innerD);
+          // Back landing slab behind stairwell [-innerW/2 .. cutXMax], [-innerD/2 .. cutZMin]
+          const lW = cutXMax - (-innerW * 0.5);
+          const backD = cutZMin - (-innerD * 0.5);
+          addSlab(-innerW * 0.5 + lW * 0.5, y1, -innerD * 0.5 + backD * 0.5, lW, backD);
+          // Front slab in front of stairwell [-innerW/2 .. cutXMax], [cutZMax .. +innerD/2]
+          const frontD = innerD * 0.5 - cutZMax;
+          addSlab(-innerW * 0.5 + lW * 0.5, y1, cutZMax + frontD * 0.5, lW, frontD);
+
+          // Safety balustrades bordering the open stairwell hole on Floor 1!
+          addRailing(cutXMax + 0.04, cutZMin, cutXMax + 0.04, cutZMax, 1);
+          addRailing(-innerW * 0.5 + 0.1, cutZMax, cutXMax + 0.04, cutZMax, 1);
+        } else {
+          addSlab(0, y1, 0, innerW, innerD);
+        }
+      }
+
+      // 3rd Story Keep Deck (Floor 2) with right-side stairwell cutout for Floor 1->2 stairs
+      if (b.floors >= 3) {
+        const y2 = 2 * b.fh + 0.14;
+        const st1 = (b.stairs || []).find((s) => s.from === 1);
+        if (st1) {
+          const cutXMin = st1.x - st1.w * 0.5 - 0.12;
+          const cutZMin = st1.zt;
+          const cutZMax = st1.zb + 0.35;
+          const lW = cutXMin - (-innerW * 0.5);
+          addSlab(-innerW * 0.5 + lW * 0.5, y2, 0, lW, innerD);
+          const rW = innerW * 0.5 - cutXMin;
+          const backD = cutZMin - (-innerD * 0.5);
+          addSlab(cutXMin + rW * 0.5, y2, -innerD * 0.5 + backD * 0.5, rW, backD);
+          const frontD = innerD * 0.5 - cutZMax;
+          addSlab(cutXMin + rW * 0.5, y2, cutZMax + frontD * 0.5, rW, frontD);
+          addRailing(cutXMin - 0.04, cutZMin, cutXMin - 0.04, cutZMax, 2);
+          addRailing(cutXMin - 0.04, cutZMax, innerW * 0.5 - 0.1, cutZMax, 2);
+        } else {
+          addSlab(0, y2, 0, innerW, innerD);
+        }
       }
     }
 
-    // Warm interior hearth/lantern light so workshops look lively & readable when opened!
+    // 2. Walkable Wooden Staircases (12 treads, stringer beams & handrails!)
+    for (const st of b.stairs || []) {
+      const yBot = st.from * b.fh + 0.14;
+      const yTop = (st.from + 1) * b.fh + 0.14;
+      const steps = 12;
+      const runLen = st.zb - st.zt;
+      const stepD = runLen / steps;
+      const stepH = b.fh / steps;
+      for (let i = 0; i < steps; i++) {
+        const t = (i + 0.5) / steps;
+        const sz = st.zb - t * runLen;
+        const sy = yBot + (i + 0.5) * stepH;
+        const tread = new THREE.Mesh(new THREE.BoxGeometry(st.w, stepH + 0.04, stepD + 0.05), plankMat);
+        tread.position.set(st.x, sy, sz);
+        ig.add(tread);
+      }
+      // Angled twin oak stringers + handrail along inner edge
+      const slopeLen = Math.hypot(runLen, b.fh);
+      const pitch = Math.atan2(b.fh, runLen);
+      for (const side of [-1, 1]) {
+        const str = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.22, slopeLen), timberMat);
+        str.position.set(st.x + side * (st.w * 0.5 - 0.04), (yBot + yTop) * 0.5 - 0.08, (st.zb + st.zt) * 0.5);
+        str.rotation.x = pitch;
+        ig.add(str);
+      }
+      const railSide = st.x < 0 ? 1 : -1;
+      const hrail = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.08, slopeLen), timberMat);
+      hrail.position.set(st.x + railSide * (st.w * 0.5 - 0.02), (yBot + yTop) * 0.5 + 0.88, (st.zb + st.zt) * 0.5);
+      hrail.rotation.x = pitch;
+      ig.add(hrail);
+    }
+
+    // 3. Interior Partition Walls (Floor-aware colliders!)
+    for (const iw of b.iwalls || []) {
+      const h = b.fh - 0.18;
+      const y = iw.fl * b.fh + 0.14 + h * 0.5;
+      const wm = new THREE.Mesh(scaleBoxUVs(new THREE.BoxGeometry(iw.w, h, iw.d), iw.w, h, iw.d, 2.8), plasterMat);
+      wm.position.set(iw.x, y, iw.z);
+      ig.add(wm);
+      addLocalObb(iw.x, iw.z, iw.w, iw.d, 0, iw.fl);
+    }
+
+    // 4. Openable Hinged Interior Doors with Brass Room Plates!
+    for (const id of b.idoors || []) {
+      const doorH = Math.min(2.35, b.fh - 0.35);
+      const yBase = id.fl * b.fh + 0.14;
+      const dGrp = new THREE.Group();
+      dGrp.position.set(id.x, yBase, id.z);
+      dGrp.rotation.y = id.r;
+
+      // Transom above interior door up to ceiling
+      const transH = Math.max(0.15, (b.fh - 0.18) - doorH);
+      const trans = new THREE.Mesh(new THREE.BoxGeometry(id.w + 0.14, transH, 0.24), plasterMat);
+      trans.position.set(0, doorH + transH * 0.5, 0);
+      const lintel = new THREE.Mesh(new THREE.BoxGeometry(id.w + 0.2, 0.14, 0.28), timberMat);
+      lintel.position.set(0, doorH, 0);
+      dGrp.add(trans, lintel);
+
+      // Hinged plank leaf
+      const pivot = new THREE.Group();
+      pivot.position.set(-id.w * 0.5 + 0.04, 0, 0);
+      const leaf = new THREE.Mesh(new THREE.BoxGeometry(id.w - 0.08, doorH - 0.06, 0.1), iDoorMat);
+      leaf.position.set((id.w - 0.08) * 0.5, (doorH - 0.06) * 0.5, 0);
+      const knob1 = new THREE.Mesh(new THREE.SphereGeometry(0.06, 6, 5), brassMat);
+      knob1.position.set(id.w - 0.26, 1.0, 0.08);
+      const knob2 = knob1.clone();
+      knob2.position.z = -0.08;
+      pivot.add(leaf, knob1, knob2);
+      dGrp.add(pivot);
+
+      // Brass Room Name Plate above the interior doorway
+      const plate = this.makeRoomPlateSprite(id.label, id.res);
+      plate.position.set(0, doorH + 0.24, 0);
+      dGrp.add(plate);
+      ig.add(dGrp);
+
+      const wx = b.x + id.x * bCos + id.z * bSin;
+      const wz = b.z - id.x * bSin + id.z * bCos;
+      const obb = this.makeObb(wx, wz, id.w, 0.28, b.facing + id.r, id.fl);
+      interiorDoors.push({
+        meta: id,
+        pivot,
+        open: false,
+        angle: 0,
+        closeTimer: 0,
+        worldX: wx,
+        worldY: b.y + yBase,
+        worldZ: wz,
+        floor: id.fl,
+        obb,
+      });
+    }
+    b._interiorDoors = interiorDoors;
+
+    // 5. Furniture Props on ALL Floors (Floor-aware colliders!)
+    for (const p of b.props) {
+      const fl = p.fl || 0;
+      ig.add(buildPropMesh(p, fl * b.fh));
+      if (p.s !== false) {
+        addLocalObb(p.x, p.z, p.w || 0.9, p.d || 0.9, p.r || 0, fl);
+      }
+    }
+
+    // 6. Warm per-floor interior lanterns so both ground floor & upstairs glow warmly!
     if (b.kind !== 'Historic Ruin') {
-      const lamp = new THREE.PointLight(0xffd28a, 1.4, Math.max(b.w, b.d) * 1.4, 1.4);
-      lamp.position.set(0, b.fh - 0.55, 0);
-      ig.add(lamp);
+      const numLights = Math.min(3, b.floors || 1);
+      for (let fl = 0; fl < numLights; fl++) {
+        const lamp = new THREE.PointLight(0xffd28a, fl === 0 ? 1.5 : 1.25, Math.max(b.w, b.d) * 1.5, 1.35);
+        lamp.position.set(fl === 1 && b.upper_layout === 'rooms' ? 1.5 : 0, fl * b.fh + b.fh - 0.55, 0);
+        ig.add(lamp);
+      }
     }
 
     b._group.add(ig);
@@ -845,6 +1275,15 @@ export class CityView {
       this.buildingInteriors.delete(b.id);
     }
     this.interiorColliders.delete(b.id);
+    b._interiorDoors = [];
+  }
+
+  toggleInteriorDoor(idr) {
+    idr.open = !idr.open;
+    idr.closeTimer = idr.open ? 4.5 : 0;
+    if (this.hooks.onToast) {
+      this.hooks.onToast(`${idr.open ? 'Opened' : 'Closed'} ${idr.meta.label}`);
+    }
   }
 
   toggleDoor(b) {
@@ -931,6 +1370,38 @@ export class CityView {
         this.ensureInteriorLoaded(b);
       } else if (this.buildingInteriors.has(b.id)) {
         this.unloadInterior(b);
+      }
+
+      // Animate & auto-close interior room doors when loaded (auto-opens for nearby NPCs too!)
+      if (b._interiorDoors && b._interiorDoors.length > 0 && this.buildingInteriors.has(b.id)) {
+        for (const idr of b._interiorDoors) {
+          let npcNearIdoor = false;
+          for (const entry of this.npcMap.values()) {
+            if (entry.meta.insideBldg !== b.id) continue;
+            if (Math.abs(entry.curPos.y - idr.worldY) < 1.6 && Math.hypot(entry.curPos.x - idr.worldX, entry.curPos.z - idr.worldZ) < 1.8) {
+              npcNearIdoor = true;
+              idr.open = true;
+              idr.closeTimer = Math.max(idr.closeTimer, 2.8);
+              break;
+            }
+          }
+          if (idr.open) {
+            const pNear = Math.abs(this.playerPos.y - idr.worldY) < 1.6 && Math.hypot(px - idr.worldX, pz - idr.worldZ) < 1.5;
+            if (pNear || npcNearIdoor) {
+              idr.closeTimer = Math.max(idr.closeTimer, 1.6);
+            } else {
+              idr.closeTimer -= dt;
+              if (idr.closeTimer <= 0) {
+                idr.open = false;
+                idr.closeTimer = 0;
+              }
+            }
+          }
+          const tAng = idr.open ? Math.PI * 0.56 : 0;
+          idr.angle += (tAng - idr.angle) * Math.min(1, dt * 10);
+          if (!idr.open && idr.angle < 0.01) idr.angle = 0;
+          idr.pivot.rotation.y = idr.angle;
+        }
       }
 
       // Show dark recessed doorway backing whenever interior is culled so distant open doors never look hollow!
@@ -1370,27 +1841,41 @@ export class CityView {
     let best = null;
     let bestD = 5.2;
 
-    // 1. Check nearby hinged doors first (so you can cleanly open/close doors right in front of you!)
-    for (const b of this.city.buildings) {
-      if (b._alwaysOpen) continue;
-      const d = Math.hypot(b._doorWorldX - this.playerPos.x, b._doorWorldZ - this.playerPos.z);
-      if (d < 3.1 && d < bestD) {
-        bestD = d;
-        best = { kind: 'door', data: b, dist: d };
+    // 1. Check nearby hinged exterior doors (only on Ground Floor!)
+    if (this.playerFloor === 0) {
+      for (const b of this.city.buildings) {
+        if (b._alwaysOpen) continue;
+        const d = Math.hypot(b._doorWorldX - this.playerPos.x, b._doorWorldZ - this.playerPos.z);
+        if (d < 3.1 && d < bestD) {
+          bestD = d;
+          best = { kind: 'door', data: b, dist: d };
+        }
       }
     }
 
-    // 1b. Check nearby visible 3D physical evidence clues inside open buildings!
+    // 1a. Check nearby interior room doors on current floor!
+    if (this.currentBuilding && this.currentBuilding._interiorDoors) {
+      for (const idr of this.currentBuilding._interiorDoors) {
+        if (idr.floor !== this.playerFloor) continue;
+        const d = Math.hypot(idr.worldX - this.playerPos.x, idr.worldZ - this.playerPos.z);
+        if (d < 2.65 && d < bestD) {
+          bestD = d;
+          best = { kind: 'idoor', data: idr, dist: d };
+        }
+      }
+    }
+
+    // 1b. Check nearby visible 3D physical evidence clues inside open buildings (3D floor-aware distance!)
     for (const ce of this.clueMeshes.values()) {
       if (!ce.group.visible) continue;
-      const d = Math.hypot(ce.meta.x - this.playerPos.x, ce.meta.z - this.playerPos.z);
+      const d = Math.hypot(ce.meta.x - this.playerPos.x, ce.meta.y - this.playerPos.y, ce.meta.z - this.playerPos.z);
       if (d < 3.4 && d < bestD) {
         bestD = d;
         best = { kind: 'clue', data: ce.meta, dist: d };
       }
     }
 
-    // 2. Nearby visible NPCs (ignore NPCs hidden behind closed doors!)
+    // 2. Nearby visible NPCs (3D distance ignores NPCs on other floors!)
     for (const entry of this.npcMap.values()) {
       if (!entry.group.visible) continue;
       const d = entry.curPos.distanceTo(this.playerPos);
@@ -1409,12 +1894,25 @@ export class CityView {
       }
     }
 
-    // 4. Inside Civic Archive OR inside your physical Home Inn / Cottage (usable bed!)
+    // 4. Inside Civic Archive OR standing by your actual upstairs Room 1 bed at Home Inn / Cottage!
     if (!best && this.currentBuilding) {
       if (this.currentBuilding.kind === 'Civic Archive') {
         best = { kind: 'archive', data: this.currentBuilding, dist: 0 };
       } else if (this.homeInnId !== null && this.currentBuilding.id === this.homeInnId) {
-        best = { kind: 'home_bed', data: this.currentBuilding, dist: 0 };
+        const b = this.currentBuilding;
+        if (b.bed && b.bed.length === 3) {
+          const [blx, blz, bfl] = b.bed;
+          const bCos = Math.cos(b.facing);
+          const bSin = Math.sin(b.facing);
+          const bwx = b.x + blx * bCos + blz * bSin;
+          const bwz = b.z - blx * bSin + blz * bCos;
+          const distBed = Math.hypot(bwx - this.playerPos.x, bwz - this.playerPos.z);
+          if (this.playerFloor === bfl && distBed < 4.2) {
+            best = { kind: 'home_bed', data: b, dist: distBed };
+          }
+        } else {
+          best = { kind: 'home_bed', data: b, dist: 0 };
+        }
       }
     }
     this.nearestInteract = best;
@@ -1424,11 +1922,13 @@ export class CityView {
   triggerNearestInteract() {
     const target = this.findNearestInteract();
     if (!target) {
-      if (this.hooks.onToast) this.hooks.onToast('Walk up to a building door, citizen, clue, or monument and press [E].');
+      if (this.hooks.onToast) this.hooks.onToast('Walk up to a door, citizen, clue, or monument and press [E].');
       return;
     }
     if (target.kind === 'door') {
       this.toggleDoor(target.data);
+    } else if (target.kind === 'idoor') {
+      this.toggleInteriorDoor(target.data);
     } else if (target.kind === 'clue' && this.hooks.onInspectClue) {
       this.hooks.onInspectClue(target.data);
     } else if (target.kind === 'npc' && this.hooks.onTalkNpc) {
@@ -1443,8 +1943,12 @@ export class CityView {
   }
 
   teleportTo(x, z, faceYaw = null) {
-    const res = this.resolveCollisions(x, z, 0.42);
-    this.playerPos.set(res.x, this.walkableHeight(res.x, res.z), res.z);
+    this.playerFloor = 0;
+    this.onStaircase = false;
+    const gy = this.terrainHeight(x, z);
+    this.playerPos.set(x, gy, z);
+    const res = this.resolveCollisions(x, z, 0.42, true, gy);
+    this.playerPos.set(res.x, this.walkableHeight(res.x, res.z, gy), res.z);
     if (faceYaw !== null) this.playerYaw = faceYaw;
     this.playerMesh.position.copy(this.playerPos);
     if (this.hooks.onPlayerMove) {
@@ -1478,11 +1982,11 @@ export class CityView {
       const cos = Math.cos(this.playerYaw);
       const dx = (sin * nf + cos * ns) * speed * dt;
       const dz = (cos * nf - sin * ns) * speed * dt;
-      const res = this.resolveCollisions(this.playerPos.x + dx, this.playerPos.z + dz, 0.42);
+      const res = this.resolveCollisions(this.playerPos.x + dx, this.playerPos.z + dz, 0.42, true, this.playerPos.y);
       this.playerPos.x = res.x;
       this.playerPos.z = res.z;
     }
-    this.playerPos.y = this.walkableHeight(this.playerPos.x, this.playerPos.z);
+    this.playerPos.y = this.walkableHeight(this.playerPos.x, this.playerPos.z, this.playerPos.y);
 
     this.playerMesh.position.copy(this.playerPos);
     this.playerMesh.rotation.y = this.playerYaw;
@@ -1560,12 +2064,13 @@ export class CityView {
     if (this.hooks.onContextUpdate) {
       this.hooks.onContextUpdate({
         building: this.currentBuilding,
+        floor: this.playerFloor,
         nearest: near,
         firstPerson: this.firstPerson,
       });
     }
 
-    // Update camera (Toggleable Third-Person / First-Person + Crouch/Sneak eye drop!)
+    // Update camera (Auto-tightening 3rd-Person indoors & on stairs with strict ceiling/wall clamping!)
     const crouchDrop = this.sneaking ? 0.42 : 0.0;
     const sin = Math.sin(this.playerYaw);
     const cos = Math.cos(this.playerYaw);
@@ -1578,20 +2083,24 @@ export class CityView {
         this.playerPos.z + cos * 8
       );
     } else {
-      const camDist = this.currentBuilding ? 3.1 : 7.4;
-      const camH = (this.currentBuilding ? 2.1 : (2.4 + Math.sin(this.camPitch) * 4.5)) - crouchDrop * 0.6;
-      const horiz = Math.cos(this.camPitch) * camDist;
+      const targetDist = this.onStaircase ? 1.85 : this.currentBuilding ? 2.45 : 7.4;
+      this._smoothCamDist += (targetDist - this._smoothCamDist) * Math.min(1, dt * 8);
+      const camH = (this.currentBuilding ? (this.onStaircase ? 1.75 : 1.95) : (2.4 + Math.sin(this.camPitch) * 4.5)) - crouchDrop * 0.6;
+      const horiz = Math.cos(this.camPitch) * this._smoothCamDist;
       let cx = this.playerPos.x - sin * horiz;
       let cz = this.playerPos.z - cos * horiz;
-      const camRes = this.resolveCollisions(cx, cz, 0.35, false);
+      const camRes = this.resolveCollisions(cx, cz, 0.34, !!this.currentBuilding, this.playerPos.y);
       cx = camRes.x;
       cz = camRes.z;
       const groundAtCam = this.terrainHeight(cx, cz);
-      this.camera.position.set(
-        cx,
-        Math.max(groundAtCam + 0.55, this.playerPos.y + Math.max(1.0, camH)),
-        cz
-      );
+      let camY = Math.max(groundAtCam + 0.55, this.playerPos.y + Math.max(1.05, camH));
+      if (this.currentBuilding) {
+        const b = this.currentBuilding;
+        const ceilFl = (b.upper_layout === 'mezzanine' && this.playerFloor === 0) ? 2 : (this.playerFloor + 1);
+        const ceilY = b.y + ceilFl * b.fh - 0.32;
+        camY = Math.min(camY, ceilY);
+      }
+      this.camera.position.set(cx, camY, cz);
       this.camera.lookAt(this.playerPos.x, this.playerPos.y + 1.45 - crouchDrop, this.playerPos.z);
     }
   }

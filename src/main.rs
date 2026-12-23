@@ -579,15 +579,26 @@ fn handle_ws_command(client_id: u64, json: &Json, sender: &WsSender, state: &App
         }
         "move" => {
             let x = json.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let y_opt = json.get("y").and_then(|v| v.as_f64()).map(|v| v as f32);
             let z = json.get("z").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
             let yaw = json.get("yaw").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
             let mut w = state.world.write().unwrap();
             let World { city, live, .. } = &mut *w;
             if let (Some(c), Some(l)) = (city.as_ref(), live.as_mut()) {
                 if let Some(p) = l.players.get_mut(&client_id) {
-                    p.x = x.clamp(-215.0, 215.0);
-                    p.z = z.clamp(-215.0, 215.0);
-                    p.y = c.terrain_height(p.x, p.z);
+                    p.x = x.clamp(-252.0, 252.0);
+                    p.z = z.clamp(-252.0, 252.0);
+                    let ground = c.terrain_height(p.x, p.z);
+                    p.y = if let Some(cy) = y_opt {
+                        if let Some(b) = c.buildings.iter().find(|b| b.contains_world(p.x, p.z)) {
+                            let max_y = b.ground_y + 0.14 + (b.floors.saturating_sub(1) as f32) * b.floor_height + 0.4;
+                            cy.clamp(b.ground_y, max_y)
+                        } else {
+                            cy.clamp(ground - 0.2, ground + 1.5)
+                        }
+                    } else {
+                        ground
+                    };
                     p.yaw = yaw;
                 }
             }

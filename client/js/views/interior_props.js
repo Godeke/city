@@ -56,7 +56,7 @@ function addLegs(g, w, d, h, thick, mat) {
   );
 }
 
-export function buildPropMesh(prop) {
+export function buildPropMesh(prop, floorYOffset = 0) {
   const g = new THREE.Group();
   const k = prop.k;
 
@@ -448,7 +448,7 @@ export function buildPropMesh(prop) {
     );
   }
 
-  g.position.set(prop.x, 0.14, prop.z);
+  g.position.set(prop.x, 0.14 + floorYOffset, prop.z);
   g.rotation.y = prop.r;
   return g;
 }

@@ -304,6 +304,9 @@ async function openCityView(prefetchedCity = null, prefetchedSociety = null) {
         if (ctx.nearest.kind === 'door') {
           const b = ctx.nearest.data;
           interactPrompt.textContent = `[E] ${b._doorOpen ? 'Close' : 'Open'} Door — ${b.name} (${b.kind})`;
+        } else if (ctx.nearest.kind === 'idoor') {
+          const idr = ctx.nearest.data;
+          interactPrompt.textContent = `[E] ${idr.open ? 'Close' : 'Open'} ${idr.meta.label}${idr.meta.res ? ' (Private)' : ''}`;
         } else if (ctx.nearest.kind === 'clue') {
           interactPrompt.textContent = `[E] Inspect Evidence: ${ctx.nearest.data.t}`;
         } else if (ctx.nearest.kind === 'npc') {
@@ -313,10 +316,15 @@ async function openCityView(prefetchedCity = null, prefetchedSociety = null) {
         } else if (ctx.nearest.kind === 'archive') {
           interactPrompt.textContent = `[E] Read Books in ${ctx.nearest.data.name}`;
         } else if (ctx.nearest.kind === 'home_bed') {
-          interactPrompt.textContent = `[E] Rest in Your Rented Bed — ${ctx.nearest.data.name}`;
+          const b = ctx.nearest.data;
+          interactPrompt.textContent = b.bed && b.bed[2] > 0
+            ? `[E] Rest in Your Rented Bed (Room 1) — ${b.name}`
+            : `[E] Rest in Your Rented Bed — ${b.name}`;
         }
       } else if (ctx.building) {
-        interactPrompt.textContent = `Inside ${ctx.building.name} (${ctx.building.kind}, Era ${ctx.building.era_built})`;
+        const flNum = (ctx.floor || 0) + 1;
+        const flTag = ctx.building.floors > 1 ? ` • Floor ${flNum}/${ctx.building.floors}` : '';
+        interactPrompt.textContent = `Inside ${ctx.building.name} (${ctx.building.kind}${flTag})`;
       } else {
         interactPrompt.textContent = '';
       }
@@ -353,7 +361,7 @@ function renderCityHud() {
     return [label, b.door[0], b.door[1], Math.atan2(dx, dz)];
   };
   const landmarks = [
-    ['North Gate', 0, -94, 0],
+    ['North Gate', app.cityData.spawn[0], app.cityData.spawn[2], 0],
     homeInnB ? doorStopOf('★ Home Inn', homeInnB) : null,
   ].filter(Boolean);
   for (const b of app.cityData.buildings) {

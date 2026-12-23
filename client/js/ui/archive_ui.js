@@ -427,8 +427,8 @@ export class ArchiveUI {
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, w, h);
 
-    // World [-175..175] -> Canvas coords (North = -Z = UP, East = +X = RIGHT)
-    const scale = Math.min(w, h) / 340;
+    // World [-220..220] -> Canvas coords (North = -Z = UP, East = +X = RIGHT)
+    const scale = Math.min(w, h) / 445;
     const ox = w * 0.5;
     const oy = h * 0.5;
     const toX = (wx) => ox + wx * scale;
@@ -438,9 +438,9 @@ export class ArchiveUI {
     if (city.has_river) {
       ctx.save();
       ctx.beginPath();
-      for (let wx = -175; wx <= 175; wx += 8) {
-        const rz = city.river_z_offset + Math.sin(wx * 0.022) * 14.0;
-        if (wx === -175) ctx.moveTo(toX(wx), toY(rz));
+      for (let wx = -225; wx <= 225; wx += 8) {
+        const rz = city.river_z_offset + Math.sin(wx * 0.018) * 14.0;
+        if (wx === -225) ctx.moveTo(toX(wx), toY(rz));
         else ctx.lineTo(toX(wx), toY(rz));
       }
       ctx.strokeStyle = 'rgba(72, 118, 146, 0.55)';
@@ -468,7 +468,7 @@ export class ArchiveUI {
 
     // 3. Central Plaza disc
     ctx.beginPath();
-    ctx.arc(toX(0), toY(0), 15 * scale, 0, Math.PI * 2);
+    ctx.arc(toX(0), toY(0), 19 * scale, 0, Math.PI * 2);
     ctx.fillStyle = 'rgba(148, 122, 86, 0.45)';
     ctx.fill();
     ctx.strokeStyle = '#5c4226';
@@ -574,14 +574,14 @@ export class ArchiveUI {
     ctx.font = 'italic 10px Georgia, serif';
     ctx.fillStyle = 'rgba(74, 51, 25, 0.88)';
     ctx.textAlign = 'left';
-    ctx.fillText('North Gate', toX(8), toY(-83));
+    ctx.fillText('North Gate', toX(10), toY(-108));
     ctx.textAlign = 'center';
-    ctx.fillText('Central Plaza', toX(0), toY(24));
-    ctx.fillText('South Bridge', toX(0), toY(115) + 12);
+    ctx.fillText('Central Plaza', toX(0), toY(28));
+    ctx.fillText('South Bridge', toX(0), toY(city.river_z_offset + 10) + 12);
     ctx.textAlign = 'right';
-    ctx.fillText('West Gate', toX(-84), toY(-8));
+    ctx.fillText('West Gate', toX(-110), toY(-10));
     ctx.textAlign = 'left';
-    ctx.fillText('East Gate', toX(84), toY(-8));
+    ctx.fillText('East Gate', toX(110), toY(-10));
     ctx.restore();
 
     canvas.onclick = (ev) => {

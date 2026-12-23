@@ -86,6 +86,7 @@ pub struct ClueProp {
     pub id: u32,
     pub case_id: u32,
     pub building_id: usize,
+    pub floor: u8,
     pub lx: f32,
     pub lz: f32,
     pub world_x: f32,
@@ -224,16 +225,16 @@ pub fn build_landmark_directions(from_x: f32, from_z: f32, target_bid: usize, ci
         }
     };
 
-    let from_in_walls = (from_x * from_x + from_z * from_z).sqrt() < 82.0;
-    let to_in_walls = (b.x * b.x + b.z * b.z).sqrt() < 82.0;
+    let from_in_walls = (from_x * from_x + from_z * from_z).sqrt() < 108.0;
+    let to_in_walls = (b.x * b.x + b.z * b.z).sqrt() < 108.0;
     let gate_hint = if !from_in_walls && to_in_walls {
         " Pass inside through the city gates toward Central Plaza first."
     } else if from_in_walls && !to_in_walls {
-        if b.z < -80.0 {
+        if b.z < -104.0 {
             " Head out through the North Gate along Northgate Avenue."
-        } else if b.z > 80.0 {
+        } else if b.z > 104.0 {
             " Head out through the South Gate down Southbridge Avenue."
-        } else if b.x > 80.0 {
+        } else if b.x > 104.0 {
             " Leave through the East Gate down Eastmarket Road."
         } else {
             " Leave through the West Gate down Westforge Road."
@@ -242,7 +243,7 @@ pub fn build_landmark_directions(from_x: f32, from_z: f32, target_bid: usize, ci
         ""
     };
 
-    let river_hint = if city.has_river && ((from_z < 105.0 && b.z > 112.0) || (from_z > 112.0 && b.z < 105.0)) {
+    let river_hint = if city.has_river && ((from_z < 136.0 && b.z > 144.0) || (from_z > 144.0 && b.z < 136.0)) {
         " You'll need to cross the stone South Bridge over the river."
     } else {
         ""
@@ -622,10 +623,11 @@ impl MysteryEngine {
         let scene_b = &city.buildings[crime_scene_id];
         let stash_b = &city.buildings[stash_bldg];
 
-        let mut make_clue = |bid: usize, lx: f32, lz: f32, kind: &str, ctitle: String, deduction: String, hidden: bool| -> ClueProp {
+        let mut make_clue = |bid: usize, floor: u8, lx: f32, lz: f32, kind: &str, ctitle: String, deduction: String, hidden: bool| -> ClueProp {
             let b = &city.buildings[bid];
-            let clamped_lx = lx.clamp(-(b.width * 0.5 - 1.1), b.width * 0.5 - 1.1);
-            let clamped_lz = lz.clamp(-(b.depth * 0.5 - 1.1), b.depth * 0.5 - 1.1);
+            let clamped_fl = floor.min(b.floors.saturating_sub(1));
+            let clamped_lx = lx.clamp(-(b.width * 0.5 - 1.3), b.width * 0.5 - 1.3);
+            let clamped_lz = lz.clamp(-(b.depth * 0.5 - 1.3), b.depth * 0.5 - 1.3);
             let (wx, wz) = b.local_to_world(clamped_lx, clamped_lz);
             let id = self.next_clue_id;
             self.next_clue_id += 1;
@@ -633,10 +635,11 @@ impl MysteryEngine {
                 id,
                 case_id,
                 building_id: bid,
+                floor: clamped_fl,
                 lx: clamped_lx,
                 lz: clamped_lz,
                 world_x: wx,
-                world_y: b.ground_y + 0.28,
+                world_y: b.floor_y_base(clamped_fl) + 0.28,
                 world_z: wz,
                 kind: kind.to_string(),
                 title: ctitle,
@@ -646,12 +649,21 @@ impl MysteryEngine {
             }
         };
 
-        // 3 deductive physical clues at the crime scene + 1 decisive hidden stash inside the suspect's residence/premises!
+        // 3 deductive physical clues at the crime scene (with the 2nd clue upstairs if the building has 2+ floors!)
+        let scene_up_fl = if scene_b.floors >= 2 { 1 } else { 0 };
+        let (up_lx, up_lz) = if scene_b.upper_layout == "mezzanine" {
+            (scene_b.width * 0.5 - 1.8, -scene_b.depth * 0.5 + 1.8)
+        } else if scene_b.kind == BuildingKind::Tavern {
+            (scene_b.width * 0.28, -scene_b.depth * 0.28) // Upstairs Guest Room 3!
+        } else {
+            (scene_b.width * 0.24, -scene_b.depth * 0.16) // Upstairs Loft / Office!
+        };
         let mut clues = vec![
             make_clue(
                 crime_scene_id,
-                -scene_b.width * 0.24,
-                scene_b.depth * 0.12,
+                0,
+                scene_b.width * 0.12,
+                scene_b.depth * 0.18,
                 "guild_token",
                 "Snagged Cloak Thread & Guild Pin".into(),
                 format!(
@@ -661,10 +673,11 @@ impl MysteryEngine {
             ),
             make_clue(
                 crime_scene_id,
-                scene_b.width * 0.24,
-                -scene_b.depth * 0.14,
+                scene_up_fl,
+                up_lx,
+                up_lz,
                 "ledger",
-                "Tampered Ledger & Ink Smudge".into(),
+                if scene_up_fl > 0 { "Tampered Upstairs Ledger & Ink Smudge".into() } else { "Tampered Ledger & Ink Smudge".into() },
                 format!(
                     "The handwriting carries the brisk marks of {} ({}), with wax dust typical of {cul_work}.{}",
                     culprit.education.as_str(),
@@ -678,8 +691,9 @@ impl MysteryEngine {
             ),
             make_clue(
                 crime_scene_id,
-                0.0,
-                scene_b.depth * 0.26,
+                0,
+                0.2,
+                scene_b.depth * 0.30,
                 "bootprints",
                 "Muddy Bootprints & Stride".into(),
                 format!(
@@ -691,20 +705,25 @@ impl MysteryEngine {
             ),
         ];
 
-        // 4th clue: decisive hidden evidence inside the suspect's home/premises (rewards sneaking in after hours or visiting!)
+        // 4th clue: decisive hidden evidence inside the suspect's home/premises (placed UPSTAIRS when 2+ stories!)
         if stash_bldg != crime_scene_id {
+            let stash_fl = if stash_b.floors >= 2 { 1 } else { 0 };
+            let stash_lx = if stash_fl > 0 { stash_b.width * 0.26 } else { stash_b.width * 0.18 };
+            let stash_lz = if stash_fl > 0 { -stash_b.depth * 0.18 } else { -stash_b.depth * 0.22 };
             clues.push(make_clue(
                 stash_bldg,
-                -stash_b.width * 0.22,
-                -stash_b.depth * 0.18,
+                stash_fl,
+                stash_lx,
+                stash_lz,
                 match arch {
                     CaseArchetype::WorkshopTheft | CaseArchetype::ContrabandSmuggling => "contraband_crate",
                     CaseArchetype::CouncilBribery | CaseArchetype::SuccessionSabotage => "sealed_note",
                     CaseArchetype::CurfewRendezvous => "vial",
                 },
-                format!("Hidden Stash at {cul_home_name}"),
+                if stash_fl > 0 { format!("Upstairs Hidden Stash at {cul_home_name}") } else { format!("Hidden Stash at {cul_home_name}") },
                 format!(
-                    "Tucked beneath a floorboard inside {}: incriminating proof linking {} directly to the incident at {}!",
+                    "Tucked beneath a floorboard {} {}: incriminating proof linking {} directly to the incident at {}!",
+                    if stash_fl > 0 { "upstairs inside" } else { "inside" },
                     stash_b.name,
                     culprit.full_name(),
                     scene_b.name
@@ -1273,6 +1292,7 @@ impl MysteryEngine {
                 o.push_kv("id", Json::Int(cl.id as i64));
                 o.push_kv("case_id", Json::Int(cl.case_id as i64));
                 o.push_kv("b", Json::Int(cl.building_id as i64));
+                o.push_kv("fl", Json::Int(cl.floor as i64));
                 o.push_kv("x", f32_round(cl.world_x, 100.0));
                 o.push_kv("y", f32_round(cl.world_y, 100.0));
                 o.push_kv("z", f32_round(cl.world_z, 100.0));
@@ -1287,11 +1307,11 @@ impl MysteryEngine {
     }
 
     // ========================================================================
-    // Binary Snapshot Persistence ("MYS2", backward compatible with "MYS1")
+    // Binary Snapshot Persistence ("MYS3", backward compatible with MYS1/MYS2)
     // ========================================================================
 
     pub fn write_binary(&self, w: &mut BinWriter) {
-        w.write_u32(0x4D59_5332); // Magic "MYS2"
+        w.write_u32(0x4D59_5333); // Magic "MYS3"
         w.write_u32(self.next_case_id);
         w.write_u32(self.next_clue_id);
 
@@ -1344,6 +1364,7 @@ impl MysteryEngine {
             for cl in &c.clues {
                 w.write_u32(cl.id);
                 w.write_u32(cl.building_id as u32);
+                w.write_u8(cl.floor);
                 w.write_f32(cl.lx);
                 w.write_f32(cl.lz);
                 w.write_f32(cl.world_x);
@@ -1364,10 +1385,11 @@ impl MysteryEngine {
             Ok(m) => m,
             Err(_) => return Ok(()),
         };
-        if magic != 0x4D59_5331 && magic != 0x4D59_5332 {
+        if magic != 0x4D59_5331 && magic != 0x4D59_5332 && magic != 0x4D59_5333 {
             return Ok(());
         }
-        let is_v2 = magic == 0x4D59_5332;
+        let is_v2 = magic == 0x4D59_5332 || magic == 0x4D59_5333;
+        let is_v3 = magic == 0x4D59_5333;
         self.next_case_id = r.read_u32()?;
         self.next_clue_id = r.read_u32()?;
 
@@ -1445,6 +1467,7 @@ impl MysteryEngine {
             for _ in 0..n_cl {
                 let cid = r.read_u32()?;
                 let bid = r.read_u32()? as usize;
+                let cfl = if is_v3 { r.read_u8()? } else { 0 };
                 let lx = r.read_f32()?;
                 let lz = r.read_f32()?;
                 let wx = r.read_f32()?;
@@ -1461,6 +1484,7 @@ impl MysteryEngine {
                     id: cid,
                     case_id: id,
                     building_id: bid,
+                    floor: cfl,
                     lx,
                     lz,
                     world_x: wx,
