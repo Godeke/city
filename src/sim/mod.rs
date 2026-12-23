@@ -1,6 +1,8 @@
 #[allow(dead_code)]
 pub mod economy;
 #[allow(dead_code)]
+pub mod mysteries;
+#[allow(dead_code)]
 pub mod politics;
 #[allow(dead_code)]
 pub mod stage1_planet;
@@ -110,6 +112,7 @@ impl World {
                 w.write_i32(g.price);
             }
             live.politics.write_binary(&mut w);
+            live.mysteries.write_binary(&mut w);
         } else {
             w.write_bool(false);
         }
@@ -168,6 +171,7 @@ impl World {
                 }
                 let _ = live.politics.read_binary_into(&mut r);
                 live.politics.sync_economy_modifiers(&mut live.economy);
+                let _ = live.mysteries.read_binary_into(&mut r);
             }
         }
         Ok(world)

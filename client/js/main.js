@@ -84,6 +84,10 @@ const archiveUI = new ArchiveUI(document.getElementById('archive-modal'), {
   onLobbyCouncil: (edict, support) => {
     wsSend({ type: 'lobby_council', edict, support });
   },
+  onPayInnTab: () => wsSend({ type: 'pay_inn_tab' }),
+  onFileAccusation: (caseId, suspectId, motive) => {
+    wsSend({ type: 'file_accusation', case_id: caseId, suspect_id: suspectId, motive });
+  },
 });
 const dialogueUI = new DialogueUI(document.getElementById('dialogue-modal'), {
   onAskTopic: (citizenId, topic) => wsSend({ type: 'talk', citizen_id: citizenId, topic }),
@@ -94,6 +98,10 @@ const dialogueUI = new DialogueUI(document.getElementById('dialogue-modal'), {
   onCompleteFavor: (favorId, citizenId) => {
     wsSend({ type: 'complete_favor', favor_id: favorId });
     setTimeout(() => wsSend({ type: 'talk', citizen_id: citizenId, topic: 'greeting' }), 180);
+  },
+  onConfrontSuspect: (caseId, suspectId, action) => {
+    wsSend({ type: 'confront_suspect', case_id: caseId, suspect_id: suspectId, action });
+    setTimeout(() => wsSend({ type: 'talk', citizen_id: suspectId, topic: 'case' }), 220);
   },
   onBuy: (goodId, buildingId, cartId, citizenId) => {
     wsSend({ type: 'buy', good_id: goodId, building_id: buildingId, cart_id: cartId });
@@ -210,6 +218,14 @@ async function openCityView(prefetchedCity = null, prefetchedSociety = null) {
   const view = new CityView(renderer, cityData, socData, {
     onToast: showToast,
     onPlayerMove: (x, y, z, yaw) => wsSend({ type: 'move', x, y, z, yaw }),
+    onToggleSneak: (sneaking) => {
+      wsSend({ type: 'set_sneak', sneaking });
+      showToast(sneaking ? 'Crouching / Sneaking (halved detection radius)' : 'Standing upright');
+      app._lastHud = 0;
+    },
+    onInspectClue: (clue) => {
+      wsSend({ type: 'inspect_clue', clue_id: clue.id });
+    },
     onTalkNpc: (citizenId) => wsSend({ type: 'talk', citizen_id: citizenId, topic: 'greeting' }),
     onInspectMonument: (mon) => {
       showToast(`${mon.name}: ${mon.inscription}`);
@@ -265,6 +281,8 @@ async function openCityView(prefetchedCity = null, prefetchedSociety = null) {
         if (ctx.nearest.kind === 'door') {
           const b = ctx.nearest.data;
           interactPrompt.textContent = `[E] ${b._doorOpen ? 'Close' : 'Open'} Door — ${b.name} (${b.kind})`;
+        } else if (ctx.nearest.kind === 'clue') {
+          interactPrompt.textContent = `[E] Inspect Evidence: ${ctx.nearest.data.t}`;
         } else if (ctx.nearest.kind === 'npc') {
           interactPrompt.textContent = `[E] Speak with ${ctx.nearest.data.name} (${ctx.nearest.data.profession})`;
         } else if (ctx.nearest.kind === 'monument') {
@@ -335,13 +353,26 @@ function renderCityHud() {
         .join('')}
     </div>
 
-    <h3>Traveler Status</h3>
+    <h3>Wayfarer &amp; Lodging</h3>
+    <div class="stat-row"><span>Status</span><strong>${me ? me.writ_tier : 'Unregistered Outsider'}</strong></div>
+    <div class="stat-row"><span>Civic Writ Standing</span><strong>${me ? me.writ_standing : 10}/100</strong></div>
     <div class="stat-row"><span>Silver Purse</span><strong>${me ? me.coin : 35}s</strong></div>
-    <div class="stat-row"><span>Hunger</span><strong>${me ? Math.round(me.hunger) : 18}%</strong></div>
+    <div class="stat-row"><span>Weekly Inn Tab</span><strong style="${me && me.sleeping_rough ? 'color:var(--danger);' : ''}">${me ? (me.weekly_tab === 0 ? 'Citizen Cottage (0s)' : me.sleeping_rough ? `OVERDUE (${me.weekly_tab}s)` : `${me.weekly_tab}s (in ${me.days_until_tab}d)`) : '18s (in 1d)'}</strong></div>
+    <div class="stat-row"><span>Hunger / Stamina</span><strong>${me ? Math.round(me.hunger) : 18}% / ${me ? Math.round(me.stamina) : 100}%</strong></div>
     <div class="bar-track"><div class="bar-fill" style="width:${me ? Math.max(4, 100 - me.hunger) : 82}%"></div></div>
-    <div style="margin-top:8px;display:flex;gap:6px;">
-      <button id="btn-open-archive" class="btn-primary" style="flex:1;">Journal & Archives [J]</button>
+    ${me && (me.sneaking || me.trespassing || me.suspicion > 1) ? `
+      <div class="delta-banner" style="${me.trespassing ? 'border-color:var(--danger);color:#ffb4b4;' : ''}">
+        ${me.trespassing ? '⚠ TRESPASSING' : '🕵 SNEAKING'}
+        ${me.suspicion > 1 ? ` • Watch Suspicion ${Math.round(me.suspicion)}%` : ''}
+      </div>
+    ` : ''}
+    <div style="margin-top:8px;display:flex;gap:5px;flex-wrap:wrap;">
+      <button id="btn-open-cases" class="btn-primary" style="flex:1;">Cases (${lv ? lv.open_cases_count ?? 2 : 2}) [J]</button>
       <button id="btn-cam-toggle" class="btn-secondary" title="Toggle 1st/3rd Person">Cam [V]</button>
+    </div>
+    <div style="margin-top:5px;display:flex;gap:5px;">
+      ${me && me.weekly_tab > 0 ? `<button id="btn-pay-tab" class="btn-secondary" style="flex:1;font-size:11px;">Pay Inn (${me.weekly_tab}s)</button>` : ''}
+      <button id="btn-rest-inn" class="btn-secondary" style="flex:1;font-size:11px;">Rest at Inn</button>
     </div>
 
     <h3>Satchel</h3>
@@ -395,7 +426,9 @@ function renderCityHud() {
   leftPanel.querySelectorAll('[data-scale]').forEach((b) => {
     b.addEventListener('click', () => wsSend({ type: 'set_timescale', scale: Number(b.dataset.scale) }));
   });
-  leftPanel.querySelector('#btn-open-archive').addEventListener('click', () => archiveUI.toggle());
+  leftPanel.querySelector('#btn-open-cases').addEventListener('click', () => archiveUI.toggle('cases'));
+  leftPanel.querySelector('#btn-pay-tab')?.addEventListener('click', () => wsSend({ type: 'pay_inn_tab' }));
+  leftPanel.querySelector('#btn-rest-inn')?.addEventListener('click', () => wsSend({ type: 'rest_at_inn' }));
   leftPanel.querySelector('#btn-cam-toggle').addEventListener('click', () => {
     if (app.activeView && app.currentMode === 5) {
       app.activeView.firstPerson = !app.activeView.firstPerson;
@@ -509,10 +542,11 @@ function renderCityHud() {
   bottomBar.innerHTML = `
     <span><strong>WASD</strong> Move</span>
     <span><strong>Shift</strong> Sprint</span>
+    <span><strong>C</strong> Sneak</span>
     <span><strong>Drag</strong> Look</span>
     <span><strong>V</strong> 1st/3rd Cam</span>
     <span><strong>E</strong> Talk/Inspect</span>
-    <span><strong>J</strong> Journal & Archives</span>
+    <span><strong>J</strong> Cases &amp; Notebook</span>
   `;
 }
 
@@ -572,6 +606,8 @@ function connectWs() {
         app._lastHud = 0;
         if (archiveUI.isOpen && archiveUI.tab === 'notebook') {
           archiveUI.refreshNotebook();
+        } else if (archiveUI.isOpen && archiveUI.tab === 'cases') {
+          archiveUI.refreshCases();
         }
       } else if (msg.type === 'chat') {
         showToast(`${msg.from}: ${msg.text}`);

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::sim::economy::{CityEconomy, HaulOrder, good_def};
+use crate::sim::mysteries::{CaseStatus, MysteryEngine};
 use crate::sim::politics::{ActiveFavor, CityPolitics, EdictKind, GoalKind, abs_day};
 use crate::sim::stage2_region::RegionHistory;
 use crate::sim::stage3_city::{BuildingKind, City, FixtureKind};
@@ -160,6 +161,10 @@ pub struct PlayerAgent {
     pub reputation: HashMap<usize, i32>,
     pub discovered_facts: Vec<u32>,
     pub color: [u8; 3],
+    pub sneaking: bool,
+    pub trespassing: bool,
+    pub suspicion: f32, // 0..100
+    pub trespass_building: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -191,6 +196,7 @@ pub struct DialoguePayload {
     pub favor_offer: Option<ActiveFavor>,
     pub deliverable_favors: Vec<ActiveFavor>,
     pub notebook_updates: Vec<String>,
+    pub confront_cases: Vec<(u32, String, i32, bool)>, // (case_id, title, hush_bribe, confessed)
 }
 
 /// Pluggable dialogue phrasing interface: defaults to 100% deterministic offline phrasing
@@ -298,6 +304,7 @@ pub struct LiveWorld {
     pub market: Vec<MarketGood>, // Legacy compatibility mirror synced from CityEconomy
     pub economy: CityEconomy,
     pub politics: CityPolitics,
+    pub mysteries: MysteryEngine,
     pub players: HashMap<u64, PlayerAgent>,
     pub recent_feed: Vec<String>,
     pub rng: Rng,
@@ -486,6 +493,7 @@ impl LiveWorld {
 
         let politics = CityPolitics::init(city, society, society.current_year, 14, &mut rng);
         politics.sync_economy_modifiers(&mut economy);
+        let mysteries = MysteryEngine::init(city, society, &politics, society.current_year, 14, &mut rng);
         let market = build_market_mirror(&economy);
 
         let mut live = Self {
@@ -498,6 +506,7 @@ impl LiveWorld {
             market,
             economy,
             politics,
+            mysteries,
             players: HashMap::new(),
             recent_feed: vec![format!(
                 "Welcome to {}, Year {} (Spring). Bakers fired ovens before dawn, food carts are open on the plaza, and the City Council convenes tomorrow (Day 15).",
@@ -823,7 +832,13 @@ impl LiveWorld {
             reputation: HashMap::new(),
             discovered_facts: Vec::new(),
             color: colors[(id as usize) % colors.len()],
+            sneaking: false,
+            trespassing: false,
+            suspicion: 0.0,
+            trespass_building: None,
         };
+        let cur_abs = abs_day(self.year, self.day_of_year);
+        self.mysteries.wayfarer_mut(&p.name, cur_abs);
         self.players.insert(id, p.clone());
         self.push_feed(format!("{} arrived through the North Gate as a traveler.", p.name));
         p
@@ -865,8 +880,87 @@ impl LiveWorld {
             self.on_new_day(city, region, society);
         }
 
+        let cur_min = self.minute_of_day;
+        let cur_day = self.day_of_year;
+        let cur_abs = abs_day(self.year, cur_day);
+        let global_hour = (cur_min / 60.0) % 24.0;
+        let move_speed = (2.6 * (1.0 + (self.time_scale - 1.0).max(0.0) * 0.35)).min(9.0);
+
+        // Player hunger, stamina, and Light Stealth / Trespassing detection!
+        let mut caught_events: Vec<(u64, String, usize)> = Vec::new();
         for p in self.players.values_mut() {
             p.hunger = (p.hunger + dt_game_min * 0.035).min(100.0);
+            let wf = self.mysteries.wayfarer_mut(&p.name, cur_abs);
+            let rough = wf.sleeping_rough;
+            let owned_cot = wf.owned_cottage_id;
+            let licensed = wf.writ_standing >= 40;
+            if rough {
+                p.stamina = (p.stamina - dt_game_min * 0.08).max(15.0);
+            }
+
+            // Detect if player is inside a private residence or after-hours closed shop!
+            let inside_b = city
+                .buildings
+                .iter()
+                .find(|b| b.contains_world(p.x, p.z))
+                .map(|b| (b.id, b.kind));
+            let after_hours = !(6.0..21.0).contains(&global_hour);
+            let is_trespass = match inside_b {
+                Some((bid, BuildingKind::House | BuildingKind::Farmhouse)) => owned_cot != Some(bid),
+                Some((_, kind)) if kind.is_workplace() && kind != BuildingKind::Tavern => after_hours,
+                _ => false,
+            };
+            p.trespassing = is_trespass;
+            p.trespass_building = if is_trespass { inside_b.map(|(id, _)| id) } else { None };
+
+            if is_trespass {
+                let detect_r = if p.sneaking { 5.2 } else { 10.5 };
+                let spotted = self.agents.iter().any(|a| {
+                    if a.activity == Activity::Sleeping {
+                        return false;
+                    }
+                    let same_b = a.inside_building == p.trespass_building;
+                    let is_guard = society.citizens[a.citizen_id].profession == Profession::Guard;
+                    if !same_b && !is_guard {
+                        return false;
+                    }
+                    ((a.x - p.x).powi(2) + (a.z - p.z).powi(2)).sqrt() <= detect_r
+                });
+                if spotted {
+                    let rate = if p.sneaking { 11.0 } else { 26.0 }
+                        * if rough { 1.35 } else if licensed { 0.78 } else { 1.0 };
+                    p.suspicion = (p.suspicion + rate * dt_real_sec).min(100.0);
+                    if p.suspicion >= 100.0 {
+                        if let Some(tbid) = p.trespass_building {
+                            caught_events.push((p.id, p.name.clone(), tbid));
+                        }
+                    }
+                } else {
+                    p.suspicion = (p.suspicion - 10.0 * dt_real_sec).max(0.0);
+                }
+            } else {
+                p.suspicion = (p.suspicion - 24.0 * dt_real_sec).max(0.0);
+            }
+        }
+        for (pid, pname, tbid) in caught_events {
+            let b = &city.buildings[tbid];
+            if let Some(p) = self.players.get_mut(&pid) {
+                let fine = 12.min(p.coin);
+                p.coin -= fine;
+                p.suspicion = 0.0;
+                p.trespassing = false;
+                p.trespass_building = None;
+                p.x = b.door_x;
+                p.z = b.door_z;
+                p.y = city.terrain_height(p.x, p.z);
+                self.politics.civic_treasury += fine;
+                self.mysteries.wayfarer_mut(&pname, cur_abs).watch_fines_paid += fine;
+                self.politics.notebook_mut(&pname).adjust_standing(3, -5);
+                self.push_feed(format!(
+                    "Caught trespassing! {pname} was escorted out of {} and fined {fine}s by the City Watch.",
+                    b.name
+                ));
+            }
         }
 
         // Pre-index civic & fixture targets once per tick
@@ -881,12 +975,6 @@ impl LiveWorld {
         let food_carts: Vec<usize> = city.fixtures.iter().filter(|f| f.kind == FixtureKind::FoodCart).map(|f| f.id).collect();
         let wells: Vec<usize> = city.fixtures.iter().filter(|f| f.kind == FixtureKind::TownWell).map(|f| f.id).collect();
         let benches: Vec<usize> = city.fixtures.iter().filter(|f| f.kind == FixtureKind::Bench).map(|f| f.id).collect();
-
-        let cur_min = self.minute_of_day;
-        let cur_day = self.day_of_year;
-        let cur_abs = abs_day(self.year, cur_day);
-        let global_hour = (cur_min / 60.0) % 24.0;
-        let move_speed = (2.6 * (1.0 + (self.time_scale - 1.0).max(0.0) * 0.35)).min(9.0);
 
         // Weekly City Council vote (once every 5 game days at ~11:45 inside the Keep / Council Hall!)
         let is_council_day = self.politics.is_council_day(cur_day);
@@ -2003,6 +2091,14 @@ impl LiveWorld {
                 self.politics.pending_edict.title()
             ));
         }
+
+        // Check weekly Tavern Inn Tabs & keep procedural mysteries posted on the Notice Board!
+        let mys_events = self
+            .mysteries
+            .on_new_day(city, society, &self.politics, self.year, self.day_of_year, &mut self.rng);
+        for ev in mys_events {
+            self.push_feed(ev);
+        }
     }
 
     pub fn talk_to_npc(
@@ -2042,7 +2138,7 @@ impl LiveWorld {
 
         let matching: Vec<KnownFact> = if topic == "greeting" {
             citizen.facts.iter().filter(|f| f.category == "self").cloned().collect()
-        } else if matches!(topic, "ambitions" | "factions" | "gossip") {
+        } else if matches!(topic, "ambitions" | "factions" | "gossip" | "case") {
             Vec::new()
         } else {
             citizen.facts.iter().filter(|f| f.category == topic).cloned().collect()
@@ -2064,6 +2160,23 @@ impl LiveWorld {
 
         let shortage_hint = self.economy.shortages.last().map(|s| s.as_str());
         let text = match topic {
+            "case" => {
+                if let Some((speech, note_up)) = self.mysteries.interview_about_case(
+                    &player_name,
+                    citizen_id,
+                    city,
+                    society,
+                    &self.politics,
+                    self.year,
+                ) {
+                    if let Some(nu) = note_up {
+                        notebook_updates.push(nu);
+                    }
+                    speech
+                } else {
+                    "No open mysteries on the Notice Board just now, traveler — enjoy the quiet while it lasts.".into()
+                }
+            }
             "ambitions" => {
                 if let Some(ref g) = goal_opt {
                     let pct = g.progress.round() as u8;
@@ -2247,6 +2360,14 @@ impl LiveWorld {
         }
         shop_goods.sort_by(|a, b| a.0.cmp(&b.0));
 
+        let confront_cases: Vec<(u32, String, i32, bool)> = self
+            .mysteries
+            .cases
+            .iter()
+            .filter(|c| c.status == CaseStatus::Open && (c.confessed || c.clues.iter().any(|cl| !cl.discovered_by.is_empty())))
+            .map(|c| (c.id, c.title.clone(), c.hush_bribe_coin, c.confessed))
+            .collect();
+
         Some(DialoguePayload {
             citizen_id,
             speaker_name: citizen.full_name(),
@@ -2275,7 +2396,123 @@ impl LiveWorld {
             favor_offer,
             deliverable_favors,
             notebook_updates,
+            confront_cases,
         })
+    }
+
+    pub fn set_player_sneak(&mut self, player_id: u64, sneaking: bool) {
+        if let Some(p) = self.players.get_mut(&player_id) {
+            p.sneaking = sneaking;
+        }
+    }
+
+    pub fn inspect_clue_for_player(&mut self, player_id: u64, clue_id: u32) -> Result<String, String> {
+        let pname = self
+            .players
+            .get(&player_id)
+            .map(|p| p.name.clone())
+            .ok_or_else(|| "Unknown player".to_string())?;
+        let (_case_id, title, deduction) = self.mysteries.inspect_clue(&pname, clue_id)?;
+        Ok(format!("Evidence Found — {title}: {deduction}"))
+    }
+
+    pub fn pay_inn_tab_for_player(&mut self, player_id: u64) -> Result<String, String> {
+        let cur_abs = abs_day(self.year, self.day_of_year);
+        let p = self.players.get_mut(&player_id).ok_or_else(|| "Unknown player".to_string())?;
+        let pname = p.name.clone();
+        self.mysteries.pay_inn_tab(&pname, cur_abs, &mut p.coin)
+    }
+
+    pub fn rest_at_inn_for_player(&mut self, player_id: u64) -> Result<String, String> {
+        let cur_abs = abs_day(self.year, self.day_of_year);
+        let p = self.players.get_mut(&player_id).ok_or_else(|| "Unknown player".to_string())?;
+        let wf = self.mysteries.wayfarer_mut(&p.name, cur_abs);
+        if wf.sleeping_rough {
+            return Err("Your Tavern lodging tab is overdue! Settle your tab before resting at the Inn.".into());
+        }
+        p.stamina = 100.0;
+        Ok("Rested warmly in your Tavern bed (Stamina restored to 100%).".into())
+    }
+
+    pub fn confront_suspect_for_player(
+        &mut self,
+        player_id: u64,
+        case_id: u32,
+        suspect_id: usize,
+        action: &str,
+        city: &City,
+        society: &mut Society,
+    ) -> Result<String, String> {
+        let pname = self
+            .players
+            .get(&player_id)
+            .map(|p| p.name.clone())
+            .ok_or_else(|| "Unknown player".to_string())?;
+        let cur_abs = abs_day(self.year, self.day_of_year);
+        let (msg, coin_d, stam_d, feed_opt) = self.mysteries.confront_suspect(
+            &pname,
+            case_id,
+            suspect_id,
+            action,
+            city,
+            society,
+            &mut self.politics,
+            self.year,
+            cur_abs,
+            &mut self.rng,
+        )?;
+        if let Some(p) = self.players.get_mut(&player_id) {
+            p.coin = (p.coin + coin_d).max(0);
+            p.stamina = (p.stamina + stam_d).clamp(5.0, 100.0);
+        }
+        if let Some(ev) = feed_opt {
+            self.push_feed(ev);
+        }
+        Ok(msg)
+    }
+
+    pub fn file_accusation_for_player(
+        &mut self,
+        player_id: u64,
+        case_id: u32,
+        suspect_id: usize,
+        motive: &str,
+        city: &City,
+        society: &mut Society,
+    ) -> Result<String, String> {
+        let pname = self
+            .players
+            .get(&player_id)
+            .map(|p| p.name.clone())
+            .ok_or_else(|| "Unknown player".to_string())?;
+        let cur_abs = abs_day(self.year, self.day_of_year);
+        let (correct, msg, coin_d, contributors, feed_opt) = self.mysteries.file_accusation(
+            &pname,
+            case_id,
+            suspect_id,
+            motive,
+            city,
+            society,
+            &mut self.politics,
+            &mut self.economy,
+            self.year,
+            cur_abs,
+            &mut self.rng,
+        )?;
+        if correct {
+            // Award coin to ALL online co-op contributors!
+            for p in self.players.values_mut() {
+                if contributors.contains(&p.name) {
+                    p.coin += coin_d;
+                }
+            }
+        } else if let Some(p) = self.players.get_mut(&player_id) {
+            p.coin = (p.coin + coin_d).max(0);
+        }
+        if let Some(ev) = feed_opt {
+            self.push_feed(ev);
+        }
+        Ok(msg)
     }
 
     pub fn accept_favor_for_player(&mut self, player_id: u64, citizen_id: usize, city: &City, society: &Society) -> Result<String, String> {
@@ -2466,7 +2703,10 @@ impl LiveWorld {
         }
         root.push_kv("npcs", Json::arr(npcs));
 
+        let cur_abs = abs_day(self.year, self.day_of_year);
         let players_j: Vec<Json> = self.players.values().map(|p| {
+            let wf_def = crate::sim::mysteries::WayfarerStatus::new(cur_abs);
+            let wf = self.mysteries.wayfarers.get(&p.name).unwrap_or(&wf_def);
             let mut o = Json::obj();
             o.push_kv("id", Json::Int(p.id as i64));
             o.push_kv("name", Json::str(&p.name));
@@ -2477,6 +2717,14 @@ impl LiveWorld {
             o.push_kv("coin", Json::Int(p.coin as i64));
             o.push_kv("hunger", f32_round(p.hunger, 10.0));
             o.push_kv("stamina", f32_round(p.stamina, 10.0));
+            o.push_kv("sneaking", Json::Bool(p.sneaking));
+            o.push_kv("trespassing", Json::Bool(p.trespassing));
+            o.push_kv("suspicion", f32_round(p.suspicion, 10.0));
+            o.push_kv("writ_tier", Json::str(wf.writ_tier()));
+            o.push_kv("writ_standing", Json::Int(wf.writ_standing as i64));
+            o.push_kv("weekly_tab", Json::Int(wf.weekly_inn_tab() as i64));
+            o.push_kv("days_until_tab", Json::Int(wf.inn_paid_until_abs_day.saturating_sub(cur_abs) as i64));
+            o.push_kv("sleeping_rough", Json::Bool(wf.sleeping_rough));
             o.push_kv("color", Json::arr(vec![
                 Json::Int(p.color[0] as i64),
                 Json::Int(p.color[1] as i64),
@@ -2492,6 +2740,8 @@ impl LiveWorld {
             o
         }).collect();
         root.push_kv("players", Json::arr(players_j));
+        root.push_kv("open_cases_count", Json::Int(self.mysteries.open_cases_count() as i64));
+        root.push_kv("clues", self.mysteries.active_clues_3d_json());
 
         let market_j: Vec<Json> = self.market.iter().map(|g| {
             let mut o = Json::obj();
@@ -2595,6 +2845,14 @@ impl DialoguePayload {
         };
         o.push_kv("favor_offer", self.favor_offer.as_ref().map(encode_favor).unwrap_or(Json::Null));
         o.push_kv("deliverable_favors", Json::arr(self.deliverable_favors.iter().map(encode_favor).collect()));
+        o.push_kv("confront_cases", Json::arr(self.confront_cases.iter().map(|(cid, title, bribe, conf)| {
+            let mut co = Json::obj();
+            co.push_kv("case_id", Json::Int(*cid as i64));
+            co.push_kv("title", Json::str(title));
+            co.push_kv("hush_bribe", Json::Int(*bribe as i64));
+            co.push_kv("confessed", Json::Bool(*conf));
+            co
+        }).collect()));
         o
     }
 }

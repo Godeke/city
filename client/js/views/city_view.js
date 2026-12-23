@@ -51,6 +51,7 @@ export class CityView {
     this.playerYaw = 0; // Facing South (+Z) straight into the North Gate & Plaza
     this.camPitch = 0.24;
     this.firstPerson = false;
+    this.sneaking = false;
     this.keys = new Set();
     this.dragging = false;
     this.lastMouse = { x: 0, y: 0 };
@@ -59,6 +60,7 @@ export class CityView {
     // Live entities & physics colliders
     this.npcMap = new Map();            // citizen_id -> { group, leftArm, rightArm, targetPos, curPos, yaw, meta }
     this.remotePlayers = new Map();     // player_id -> { group, targetPos, curPos }
+    this.clueMeshes = new Map();        // clue_id -> { group, meta }
     this.buildingInteriors = new Map(); // building_id -> THREE.Group (door-gated!)
     this.interiorColliders = new Map(); // building_id -> Array<OBB> (active while interior loaded!)
     this.doorColliders = new Map();     // building_id -> OBB (active while door closed!)
@@ -1207,6 +1209,65 @@ export class CityView {
         this.remotePlayers.delete(pid);
       }
     }
+
+    // Sync active 3D physical mystery clues inside buildings!
+    const seenClues = new Set();
+    for (const cl of msg.clues || []) {
+      seenClues.add(cl.id);
+      let ce = this.clueMeshes.get(cl.id);
+      if (!ce) {
+        const g = this.buildClueMesh(cl);
+        g.position.set(cl.x, cl.y, cl.z);
+        g.visible = this.buildingInteriors.has(cl.b);
+        this.scene.add(g);
+        ce = { group: g, meta: cl };
+        this.clueMeshes.set(cl.id, ce);
+      } else {
+        ce.meta = cl;
+        if (ce.group.userData.ring) {
+          ce.group.userData.ring.material.color.setHex(cl.found ? 0x6ec284 : 0xf0c256);
+        }
+      }
+    }
+    for (const [cid, ce] of this.clueMeshes.entries()) {
+      if (!seenClues.has(cid)) {
+        this.scene.remove(ce.group);
+        this.clueMeshes.delete(cid);
+      }
+    }
+  }
+
+  buildClueMesh(cl) {
+    const g = new THREE.Group();
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: cl.found ? 0x6ec284 : 0xf0c256,
+      transparent: true,
+      opacity: 0.78,
+      side: THREE.DoubleSide,
+    });
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.26, 0.36, 18), ringMat);
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = -0.06;
+    g.add(ring);
+    g.userData.ring = ring;
+
+    let item;
+    if (cl.k === 'contraband_crate') {
+      item = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.34, 0.42), new THREE.MeshStandardMaterial({ color: 0x8f6234, flatShading: true }));
+    } else if (cl.k === 'vial') {
+      item = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.1, 0.28, 7), new THREE.MeshStandardMaterial({ color: 0x58c47a, emissive: 0x164022 }));
+    } else if (cl.k === 'bootprints') {
+      item = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.04, 0.22), new THREE.MeshStandardMaterial({ color: 0x5c422c }));
+    } else if (cl.k === 'guild_token') {
+      item = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 0.05, 8), new THREE.MeshStandardMaterial({ color: 0xe6b94c, metalness: 0.65, roughness: 0.3 }));
+    } else {
+      // Ledger / sealed note parchment
+      item = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.07, 0.28), new THREE.MeshStandardMaterial({ color: 0xe8d9b4, emissive: 0x2b210e }));
+    }
+    item.position.y = 0.08;
+    g.add(item);
+    g.userData.item = item;
+    return g;
   }
 
   updateSkyForTime(min) {
@@ -1242,6 +1303,9 @@ export class CityView {
         this.firstPerson = !this.firstPerson;
         this.playerMesh.visible = !this.firstPerson;
         if (this.hooks.onToast) this.hooks.onToast(this.firstPerson ? 'Camera: First-Person' : 'Camera: Third-Person');
+      } else if (k === 'KeyC') {
+        this.sneaking = !this.sneaking;
+        if (this.hooks.onToggleSneak) this.hooks.onToggleSneak(this.sneaking);
       } else if (k === 'KeyE') {
         this.triggerNearestInteract();
       } else if (k === 'KeyJ' && this.hooks.onToggleArchive) {
@@ -1284,6 +1348,16 @@ export class CityView {
       }
     }
 
+    // 1b. Check nearby visible 3D physical evidence clues inside open buildings!
+    for (const ce of this.clueMeshes.values()) {
+      if (!ce.group.visible) continue;
+      const d = Math.hypot(ce.meta.x - this.playerPos.x, ce.meta.z - this.playerPos.z);
+      if (d < 3.4 && d < bestD) {
+        bestD = d;
+        best = { kind: 'clue', data: ce.meta, dist: d };
+      }
+    }
+
     // 2. Nearby visible NPCs (ignore NPCs hidden behind closed doors!)
     for (const entry of this.npcMap.values()) {
       if (!entry.group.visible) continue;
@@ -1319,6 +1393,8 @@ export class CityView {
     }
     if (target.kind === 'door') {
       this.toggleDoor(target.data);
+    } else if (target.kind === 'clue' && this.hooks.onInspectClue) {
+      this.hooks.onInspectClue(target.data);
     } else if (target.kind === 'npc' && this.hooks.onTalkNpc) {
       this.hooks.onTalkNpc(target.data.id);
     } else if (target.kind === 'monument' && this.hooks.onInspectMonument) {
@@ -1355,7 +1431,8 @@ export class CityView {
     if (this.keys.has('KeyR')) this.playerYaw -= dt * 1.9;
 
     if (fwd !== 0 || strafe !== 0) {
-      const speed = (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight')) ? 13.5 : 7.5;
+      const sprinting = !this.sneaking && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'));
+      const speed = this.sneaking ? 4.1 : sprinting ? 13.5 : 7.5;
       const len = Math.hypot(fwd, strafe);
       const nf = fwd / len;
       const ns = strafe / len;
@@ -1371,6 +1448,7 @@ export class CityView {
 
     this.playerMesh.position.copy(this.playerPos);
     this.playerMesh.rotation.y = this.playerYaw;
+    this.playerMesh.scale.y = this.sneaking ? 0.78 : 1.0;
 
     // Send position updates to server ~10Hz
     const now = performance.now();
@@ -1430,6 +1508,16 @@ export class CityView {
       entry.group.rotation.y = entry.yaw;
     }
 
+    // Update visibility & subtle pulse animation on 3D physical evidence clues
+    for (const ce of this.clueMeshes.values()) {
+      const vis = this.buildingInteriors.has(ce.meta.b);
+      ce.group.visible = vis;
+      if (vis && ce.group.userData.item) {
+        ce.group.userData.item.rotation.y = now * 0.0014;
+        ce.group.userData.item.position.y = 0.08 + Math.sin(now * 0.004) * 0.035;
+      }
+    }
+
     const near = this.findNearestInteract();
     if (this.hooks.onContextUpdate) {
       this.hooks.onContextUpdate({
@@ -1439,33 +1527,34 @@ export class CityView {
       });
     }
 
-    // Update camera (Toggleable Third-Person / First-Person)
+    // Update camera (Toggleable Third-Person / First-Person + Crouch/Sneak eye drop!)
+    const crouchDrop = this.sneaking ? 0.42 : 0.0;
     const sin = Math.sin(this.playerYaw);
     const cos = Math.cos(this.playerYaw);
     if (this.firstPerson) {
-      this.camera.position.set(this.playerPos.x, this.playerPos.y + 1.62, this.playerPos.z);
+      const eyeY = this.playerPos.y + 1.62 - crouchDrop;
+      this.camera.position.set(this.playerPos.x, eyeY, this.playerPos.z);
       this.camera.lookAt(
         this.playerPos.x + sin * 8,
-        this.playerPos.y + 1.62 - Math.sin(this.camPitch) * 6,
+        eyeY - Math.sin(this.camPitch) * 6,
         this.playerPos.z + cos * 8
       );
     } else {
       const camDist = this.currentBuilding ? 3.1 : 7.4;
-      const camH = this.currentBuilding ? 2.1 : (2.4 + Math.sin(this.camPitch) * 4.5);
+      const camH = (this.currentBuilding ? 2.1 : (2.4 + Math.sin(this.camPitch) * 4.5)) - crouchDrop * 0.6;
       const horiz = Math.cos(this.camPitch) * camDist;
       let cx = this.playerPos.x - sin * horiz;
       let cz = this.playerPos.z - cos * horiz;
-      // Pull third-person camera clear of exterior walls if needed (ignore small furniture so camera stays smooth)
       const camRes = this.resolveCollisions(cx, cz, 0.35, false);
       cx = camRes.x;
       cz = camRes.z;
       const groundAtCam = this.terrainHeight(cx, cz);
       this.camera.position.set(
         cx,
-        Math.max(groundAtCam + 0.6, this.playerPos.y + Math.max(1.2, camH)),
+        Math.max(groundAtCam + 0.55, this.playerPos.y + Math.max(1.0, camH)),
         cz
       );
-      this.camera.lookAt(this.playerPos.x, this.playerPos.y + 1.45, this.playerPos.z);
+      this.camera.lookAt(this.playerPos.x, this.playerPos.y + 1.45 - crouchDrop, this.playerPos.z);
     }
   }
 

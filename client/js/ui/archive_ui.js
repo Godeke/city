@@ -3,7 +3,7 @@ export class ArchiveUI {
     this.el = container;
     this.hooks = hooks || {};
     this.isOpen = false;
-    this.tab = 'notebook'; // 'notebook' | 'journal' | 'books' | 'genealogy' | 'census' | 'economy'
+    this.tab = 'cases'; // 'cases' | 'notebook' | 'journal' | 'books' | 'genealogy' | 'census' | 'economy'
     this.notebookSub = 'web'; // 'web' | 'buildings' | 'civic' | 'favors'
     this.books = [];
     this.society = null;
@@ -12,6 +12,7 @@ export class ArchiveUI {
     this.selectedBookIdx = 0;
     this.economy = null;
     this.notebook = null;
+    this.casesData = null;
     this.selectedWebNodeId = null;
     this.selectedBuildingId = null;
     this._nodePositions = [];
@@ -27,6 +28,17 @@ export class ArchiveUI {
       this.economy = await r.json();
       if (this.isOpen && this.tab === 'economy') this.render();
     }
+  }
+
+  async refreshCases() {
+    const pname = encodeURIComponent(this.getPlayerName());
+    const [cr, nr] = await Promise.all([
+      fetch(`/api/cases?player=${pname}`),
+      fetch(`/api/notebook?player=${pname}`),
+    ]);
+    if (cr.ok) this.casesData = await cr.json();
+    if (nr.ok) this.notebook = await nr.json();
+    if (this.isOpen && this.tab === 'cases') this.render();
   }
 
   async refreshNotebook() {
@@ -98,6 +110,7 @@ export class ArchiveUI {
     if (this.isOpen) {
       if (this.tab === 'economy') this.refreshEconomy();
       if (this.tab === 'notebook') this.refreshNotebook();
+      if (this.tab === 'cases') this.refreshCases();
       this.render();
     }
   }
@@ -110,17 +123,19 @@ export class ArchiveUI {
   render() {
     if (!this.isOpen) return;
     const knownCnt = this.notebook?.known_citizens?.length ?? 0;
+    const openCasesCnt = (this.casesData?.cases || []).filter((c) => c.status === 'Open').length;
     this.el.innerHTML = `
       <div class="archive-window">
         <div class="modal-header">
-          <div class="modal-title">Wayfarer's Notebook, Civic Charter & Archives</div>
+          <div class="modal-title">Wayfarer's Case Board, Notebook &amp; Archives</div>
           <button id="arc-close" class="btn-secondary">Close [J]</button>
         </div>
 
         <div class="topic-row" style="margin-bottom:12px;">
-          <button class="btn-secondary ${this.tab === 'notebook' ? 'active' : ''}" data-tab="notebook">Society & Notes (${knownCnt})</button>
+          <button class="btn-secondary ${this.tab === 'cases' ? 'active' : ''}" data-tab="cases">Cases &amp; Evidence (${openCasesCnt})</button>
+          <button class="btn-secondary ${this.tab === 'notebook' ? 'active' : ''}" data-tab="notebook">Society &amp; Notes (${knownCnt})</button>
           <button class="btn-secondary ${this.tab === 'journal' ? 'active' : ''}" data-tab="journal">Journal (${this.journalFacts.length})</button>
-          <button class="btn-secondary ${this.tab === 'books' ? 'active' : ''}" data-tab="books">Grand Archive (${this.books.length})</button>
+          <button class="btn-secondary ${this.tab === 'books' ? 'active' : ''}" data-tab="books">Archive (${this.books.length})</button>
           <button class="btn-secondary ${this.tab === 'genealogy' ? 'active' : ''}" data-tab="genealogy">Family Tree</button>
           <button class="btn-secondary ${this.tab === 'census' ? 'active' : ''}" data-tab="census">Census</button>
           <button class="btn-secondary ${this.tab === 'economy' ? 'active' : ''}" data-tab="economy">Economy</button>
@@ -136,12 +151,15 @@ export class ArchiveUI {
         this.tab = b.dataset.tab;
         if (this.tab === 'economy') this.refreshEconomy();
         if (this.tab === 'notebook') this.refreshNotebook();
+        if (this.tab === 'cases') this.refreshCases();
         this.render();
       });
     });
 
     const body = this.el.querySelector('#arc-body');
-    if (this.tab === 'notebook') {
+    if (this.tab === 'cases') {
+      this.renderCasesBoard(body);
+    } else if (this.tab === 'notebook') {
       this.renderNotebook(body);
     } else if (this.tab === 'journal') {
       if (this.journalFacts.length === 0) {
@@ -292,6 +310,128 @@ export class ArchiveUI {
         body.querySelector('#econ-refresh').addEventListener('click', () => this.refreshEconomy());
       }
     }
+  }
+
+  renderCasesBoard(body) {
+    const data = this.casesData;
+    if (!data) {
+      body.innerHTML = '<p class="meta">Loading Notice Board &amp; active mysteries...</p>';
+      return;
+    }
+    const wf = data.wayfarer || {};
+    const openCases = (data.cases || []).filter((c) => c.status === 'Open');
+    const closedCases = (data.cases || []).filter((c) => c.status !== 'Open');
+    const knownSuspects = (this.notebook?.known_citizens || []);
+
+    body.innerHTML = `
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">${wf.writ_tier || 'Unregistered Outsider'} — Civic Writ Standing ${wf.writ_standing ?? 10}/100</span>
+          <span class="badge ${wf.sleeping_rough ? 'stale' : 'fresh'}">
+            ${wf.weekly_tab === 0 ? `Cottage: ${wf.cottage_name || 'Owned'}` : wf.sleeping_rough ? 'SLEEPING ROUGH (Tab Overdue!)' : `Inn Tab: ${wf.weekly_tab}s (due in ${wf.days_until_tab}d)`}
+          </span>
+        </div>
+        <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, wf.writ_standing ?? 10)}%"></div></div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;flex-wrap:wrap;gap:6px;">
+          <span class="meta" style="margin:0;">Solved: <strong>${wf.cases_solved ?? 0}</strong> • Buried: <strong>${wf.cases_compromised ?? 0}</strong> • Reach 40 for Licensed Investigator (10s tab), 80 for Citizen's Writ Cottage (0s tab)!</span>
+          <div style="display:flex;gap:6px;">
+            ${wf.weekly_tab > 0 ? `<button id="cb-pay-tab" class="btn-primary" style="font-size:11px;">Pay Inn Tab (${wf.weekly_tab}s)</button>` : ''}
+            <button id="cb-refresh" class="btn-secondary" style="font-size:11px;">Refresh</button>
+          </div>
+        </div>
+      </div>
+
+      <h3>Open Shared City Cases (${openCases.length})</h3>
+      ${openCases.length === 0 ? '<p class="meta">No open mysteries right now — check back tomorrow.</p>' : openCases.map((c) => `
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title" style="font-size:15px;">#${c.id}: ${c.title}</span>
+            <span class="badge">${c.archetype} • ${c.reward_coin}s + ${c.reward_writ} Writ</span>
+          </div>
+          <div class="meta" style="color:var(--text);margin-top:4px;">${c.summary}</div>
+          <div class="meta" style="margin-top:4px;">
+            Crime Scene: <strong>${c.crime_scene_name} (${c.crime_scene_kind})</strong> •
+            Patron: <strong>${c.patron_name}</strong> •
+            Evidence: <strong>${c.found_clues.length}/${c.total_clues}</strong>
+            ${c.confessed ? ' • <span class="badge fresh">CONFESSION OBTAINED</span>' : ''}
+            ${c.contributors.length ? ` • Co-op Investigators: <em>${c.contributors.join(', ')}</em>` : ''}
+          </div>
+
+          ${c.found_clues.length > 0 ? `
+            <div class="facts-box">
+              <div class="facts-title">Collected Physical Evidence</div>
+              ${c.found_clues.map((cl) => `
+                <div class="fact-item">
+                  <span class="badge fresh">${cl.building_name}</span>
+                  <strong>${cl.title}</strong> — ${cl.deduction}
+                  <span class="meta">(Found by ${cl.discovered_by.join(', ')})</span>
+                </div>
+              `).join('')}
+            </div>
+          ` : '<div class="meta" style="margin-top:6px;"><em>Visit <strong>' + c.crime_scene_name + '</strong> and press <strong>[E]</strong> on glowing clues inside, or ask locals to Investigate Case!</em></div>'}
+
+          ${c.witness_notes.length > 0 ? `
+            <div class="facts-box">
+              <div class="facts-title">Witness Sightings &amp; Alibi Notes</div>
+              ${c.witness_notes.map((n) => `<div class="fact-item">• ${n}</div>`).join('')}
+            </div>
+          ` : ''}
+
+          <div class="facts-box">
+            <div class="facts-title">File Formal Accusation (Watch Captain / Patron)</div>
+            ${knownSuspects.length === 0
+              ? '<div class="meta">Meet suspects in town first so they appear in your Wayfarer\'s Notebook shortlist!</div>'
+              : `
+                <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                  <select class="case-select" data-acc-suspect="${c.id}" style="background:#182130;color:var(--text);border:1px solid rgba(255,255,255,0.16);border-radius:6px;padding:5px 8px;font-size:12px;">
+                    ${knownSuspects.map((s) => `<option value="${s.id}">${s.name} (${s.profession}${s.guild ? ', ' + s.guild : ''})</option>`).join('')}
+                  </select>
+                  <select class="case-select" data-acc-motive="${c.id}" style="background:#182130;color:var(--text);border:1px solid rgba(255,255,255,0.16);border-radius:6px;padding:5px 8px;font-size:12px;">
+                    <option value="greed">Motive: Greed / Workshop Theft</option>
+                    <option value="succession">Motive: Shop Succession Sabotage</option>
+                    <option value="rivalry">Motive: Guild Rivalry / Smuggling</option>
+                    <option value="politics">Motive: Council Bribery / Politics</option>
+                    <option value="secret">Motive: Secret After-Curfew Dealings</option>
+                  </select>
+                  <button class="btn-primary" data-file-acc="${c.id}">File Accusation</button>
+                </div>
+              `}
+          </div>
+        </div>
+      `).join('')}
+
+      ${closedCases.length > 0 ? `
+        <h3>Resolved &amp; Closed Cases (${closedCases.length})</h3>
+        ${closedCases.map((c) => `
+          <div class="card" style="opacity:0.75;">
+            <div class="card-header">
+              <span class="card-title">#${c.id}: ${c.title}</span>
+              <span class="badge ${c.status === 'Solved' ? 'fresh' : 'stale'}">${c.status}</span>
+            </div>
+            <div class="meta">${c.resolution_summary || c.summary}</div>
+          </div>
+        `).join('')}
+      ` : ''}
+    `;
+
+    body.querySelector('#cb-refresh')?.addEventListener('click', () => this.refreshCases());
+    body.querySelector('#cb-pay-tab')?.addEventListener('click', () => {
+      if (this.hooks.onPayInnTab) {
+        this.hooks.onPayInnTab();
+        setTimeout(() => this.refreshCases(), 250);
+      }
+    });
+    body.querySelectorAll('[data-file-acc]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cid = Number(btn.dataset.fileAcc);
+        const susSel = body.querySelector(`[data-acc-suspect="${cid}"]`);
+        const motSel = body.querySelector(`[data-acc-motive="${cid}"]`);
+        if (susSel && motSel && this.hooks.onFileAccusation) {
+          this.hooks.onFileAccusation(cid, Number(susSel.value), motSel.value);
+          setTimeout(() => this.refreshCases(), 300);
+        }
+      });
+    });
   }
 
   renderNotebook(body) {

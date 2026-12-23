@@ -322,6 +322,21 @@ fn handle_api(stream: &mut TcpStream, req: &HttpRequest, state: &AppState) -> st
             }
             write_json(stream, "404 Not Found", "{\"error\":\"Live world not active\"}")
         }
+        ("GET", "/api/cases") => {
+            let player_name = req
+                .query
+                .get("player")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Wayfarer");
+            let w = state.world.read().unwrap();
+            if let (Some(city), Some(soc), Some(live)) = (w.city.as_ref(), w.society.as_ref(), w.live.as_ref()) {
+                let cur_abs = sim::politics::abs_day(live.year, live.day_of_year);
+                let cs = live.mysteries.cases_json(player_name, city, soc, cur_abs);
+                return write_json(stream, "200 OK", &cs.encode());
+            }
+            write_json(stream, "404 Not Found", "{\"error\":\"Live world not active\"}")
+        }
         ("POST", "/api/notebook/note") => {
             let body_str = String::from_utf8_lossy(&req.body);
             let parsed = Json::parse(&body_str).unwrap_or_else(|_| Json::obj());
@@ -687,6 +702,77 @@ fn handle_ws_command(client_id: u64, json: &Json, sender: &WsSender, state: &App
                 let mut w = state.world.write().unwrap();
                 if let Some(ref mut lv) = w.live {
                     lv.lobby_council_for_player(client_id, edict, support)
+                } else {
+                    Err("City not live".into())
+                }
+            };
+            send_action_result(sender, res);
+        }
+        "set_sneak" => {
+            let sneaking = json.get("sneaking").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut w = state.world.write().unwrap();
+            if let Some(ref mut lv) = w.live {
+                lv.set_player_sneak(client_id, sneaking);
+            }
+        }
+        "inspect_clue" => {
+            let clue_id = json.get("clue_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let res = {
+                let mut w = state.world.write().unwrap();
+                if let Some(ref mut lv) = w.live {
+                    lv.inspect_clue_for_player(client_id, clue_id)
+                } else {
+                    Err("City not live".into())
+                }
+            };
+            send_action_result(sender, res);
+        }
+        "pay_inn_tab" => {
+            let res = {
+                let mut w = state.world.write().unwrap();
+                if let Some(ref mut lv) = w.live {
+                    lv.pay_inn_tab_for_player(client_id)
+                } else {
+                    Err("City not live".into())
+                }
+            };
+            send_action_result(sender, res);
+        }
+        "rest_at_inn" => {
+            let res = {
+                let mut w = state.world.write().unwrap();
+                if let Some(ref mut lv) = w.live {
+                    lv.rest_at_inn_for_player(client_id)
+                } else {
+                    Err("City not live".into())
+                }
+            };
+            send_action_result(sender, res);
+        }
+        "confront_suspect" => {
+            let case_id = json.get("case_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let suspect_id = json.get("suspect_id").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let action = json.get("action").and_then(|v| v.as_str()).unwrap_or("press");
+            let res = {
+                let mut w = state.world.write().unwrap();
+                let World { city, society, live, .. } = &mut *w;
+                if let (Some(c), Some(s), Some(l)) = (city.as_ref(), society.as_mut(), live.as_mut()) {
+                    l.confront_suspect_for_player(client_id, case_id, suspect_id, action, c, s)
+                } else {
+                    Err("City not live".into())
+                }
+            };
+            send_action_result(sender, res);
+        }
+        "file_accusation" => {
+            let case_id = json.get("case_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let suspect_id = json.get("suspect_id").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let motive = json.get("motive").and_then(|v| v.as_str()).unwrap_or("greed");
+            let res = {
+                let mut w = state.world.write().unwrap();
+                let World { city, society, live, .. } = &mut *w;
+                if let (Some(c), Some(s), Some(l)) = (city.as_ref(), society.as_mut(), live.as_mut()) {
+                    l.file_accusation_for_player(client_id, case_id, suspect_id, motive, c, s)
                 } else {
                     Err("City not live".into())
                 }

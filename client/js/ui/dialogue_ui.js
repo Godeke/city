@@ -22,6 +22,7 @@ export class DialogueUI {
     if (!d) return;
     const topics = [
       ['greeting', 'Intro'],
+      ['case', 'Investigate Case'],
       ['ambitions', 'Ambitions'],
       ['factions', 'Guilds & Council'],
       ['gossip', 'Gossip & Ties'],
@@ -122,6 +123,29 @@ export class DialogueUI {
         </div>
       ` : ''}
 
+      ${d.confront_cases && d.confront_cases.length > 0 ? `
+        <div class="favor-box">
+          <div class="facts-title">Private Confrontation (Use Your Evidence)</div>
+          ${d.confront_cases
+            .map(
+              (c) => `
+              <div class="card">
+                <div class="card-header">
+                  <span class="card-title">${c.title}</span>
+                  ${c.confessed ? '<span class="badge fresh">Confessed</span>' : '<span class="badge aging">Suspect?</span>'}
+                </div>
+                <div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:5px;">
+                  <button class="btn-primary" data-confront="${c.case_id}" data-action="press">Press for Confession</button>
+                  <button class="btn-secondary" data-confront="${c.case_id}" data-action="subdue">Subdue (Last Resort)</button>
+                  <button class="btn-secondary" data-confront="${c.case_id}" data-action="hush_money">Take Hush Money (+${c.hush_bribe}s)</button>
+                </div>
+              </div>
+            `
+            )
+            .join('')}
+        </div>
+      ` : ''}
+
       ${d.facts_learned && d.facts_learned.length > 0 ? `
         <div class="facts-box">
           <div class="facts-title">Recorded in Investigative Journal</div>
@@ -177,6 +201,13 @@ export class DialogueUI {
       btn.addEventListener('click', () => {
         if (this.hooks.onCompleteFavor) {
           this.hooks.onCompleteFavor(Number(btn.dataset.completeFavor), d.citizen_id);
+        }
+      });
+    });
+    this.el.querySelectorAll('[data-confront]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (this.hooks.onConfrontSuspect) {
+          this.hooks.onConfrontSuspect(Number(btn.dataset.confront), d.citizen_id, btn.dataset.action);
         }
       });
     });
