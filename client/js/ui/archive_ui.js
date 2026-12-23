@@ -7,6 +7,7 @@ export class ArchiveUI {
     this.notebookSub = 'web'; // 'web' | 'buildings' | 'civic' | 'favors'
     this.books = [];
     this.society = null;
+    this.cityData = null;
     this.journalFacts = [];
     this.selectedCitizen = null;
     this.selectedBookIdx = 0;
@@ -15,7 +16,9 @@ export class ArchiveUI {
     this.casesData = null;
     this.selectedWebNodeId = null;
     this.selectedBuildingId = null;
+    this.selectedMapBldgId = null;
     this._nodePositions = [];
+    this._mapHits = [];
   }
 
   getPlayerName() {
@@ -38,7 +41,7 @@ export class ArchiveUI {
     ]);
     if (cr.ok) this.casesData = await cr.json();
     if (nr.ok) this.notebook = await nr.json();
-    if (this.isOpen && this.tab === 'cases') this.render();
+    if (this.isOpen && (this.tab === 'cases' || this.tab === 'map')) this.render();
   }
 
   async refreshNotebook() {
@@ -74,9 +77,10 @@ export class ArchiveUI {
     this.render();
   }
 
-  setData({ books, society }) {
+  setData({ books, society, city }) {
     if (books) this.books = books;
     if (society) this.society = society;
+    if (city) this.cityData = city;
   }
 
   recordFacts(facts) {
@@ -110,7 +114,7 @@ export class ArchiveUI {
     if (this.isOpen) {
       if (this.tab === 'economy') this.refreshEconomy();
       if (this.tab === 'notebook') this.refreshNotebook();
-      if (this.tab === 'cases') this.refreshCases();
+      if (this.tab === 'cases' || this.tab === 'map') this.refreshCases();
       this.render();
     }
   }
@@ -132,8 +136,9 @@ export class ArchiveUI {
         </div>
 
         <div class="topic-row" style="margin-bottom:12px;">
-          <button class="btn-secondary ${this.tab === 'cases' ? 'active' : ''}" data-tab="cases">Cases &amp; Evidence (${openCasesCnt})</button>
-          <button class="btn-secondary ${this.tab === 'notebook' ? 'active' : ''}" data-tab="notebook">Society &amp; Notes (${knownCnt})</button>
+          <button class="btn-secondary ${this.tab === 'map' ? 'active' : ''}" data-tab="map">City Map</button>
+          <button class="btn-secondary ${this.tab === 'cases' ? 'active' : ''}" data-tab="cases">Cases (${openCasesCnt})</button>
+          <button class="btn-secondary ${this.tab === 'notebook' ? 'active' : ''}" data-tab="notebook">Society (${knownCnt})</button>
           <button class="btn-secondary ${this.tab === 'journal' ? 'active' : ''}" data-tab="journal">Journal (${this.journalFacts.length})</button>
           <button class="btn-secondary ${this.tab === 'books' ? 'active' : ''}" data-tab="books">Archive (${this.books.length})</button>
           <button class="btn-secondary ${this.tab === 'genealogy' ? 'active' : ''}" data-tab="genealogy">Family Tree</button>
@@ -151,13 +156,15 @@ export class ArchiveUI {
         this.tab = b.dataset.tab;
         if (this.tab === 'economy') this.refreshEconomy();
         if (this.tab === 'notebook') this.refreshNotebook();
-        if (this.tab === 'cases') this.refreshCases();
+        if (this.tab === 'cases' || this.tab === 'map') this.refreshCases();
         this.render();
       });
     });
 
     const body = this.el.querySelector('#arc-body');
-    if (this.tab === 'cases') {
+    if (this.tab === 'map') {
+      this.renderParchmentMap(body);
+    } else if (this.tab === 'cases') {
       this.renderCasesBoard(body);
     } else if (this.tab === 'notebook') {
       this.renderNotebook(body);
@@ -310,6 +317,285 @@ export class ArchiveUI {
         body.querySelector('#econ-refresh').addEventListener('click', () => this.refreshEconomy());
       }
     }
+  }
+
+  renderParchmentMap(body) {
+    const city = this.cityData;
+    const wf = this.casesData?.wayfarer || {};
+    if (!city) {
+      body.innerHTML = '<p class="meta">City chart not loaded yet.</p>';
+      return;
+    }
+    const discSet = new Set(wf.discovered_buildings || []);
+    const heardSet = new Set(wf.heard_buildings || []);
+    const openCases = (this.casesData?.cases || []).filter((c) => c.status === 'Open');
+    const caseSceneIds = new Set(openCases.map((c) => c.crime_scene_id));
+    const homeId = wf.home_inn_id ?? null;
+
+    const selB = this.selectedMapBldgId !== null
+      ? city.buildings.find((b) => b.id === this.selectedMapBldgId)
+      : (homeId !== null ? city.buildings.find((b) => b.id === homeId) : null);
+
+    body.innerHTML = `
+      <div class="notebook-grid" style="height:100%;">
+        <div class="web-canvas-wrap" style="background:#d9c8a3;border-color:#9e8253;">
+          <canvas id="parchment-map-canvas" class="web-canvas"></canvas>
+          <div class="web-legend" style="background:rgba(48,34,18,0.92);color:#e8d8b5;">
+            <span><strong style="color:#ffd266;">★</strong> Home Inn</span>
+            <span><strong style="color:#422c16;">■</strong> Discovered</span>
+            <span><strong style="color:#8c6940;">◌ ?</strong> Heard Of</span>
+            <span><strong style="color:#b83333;">●</strong> Case Scene</span>
+            <span><strong style="color:#2b6cb0;">▲</strong> You</span>
+            <span><em>Walk within 22m to ink buildings onto chart</em></span>
+          </div>
+        </div>
+        <div class="dossier-pane">
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title">Wayfarer's Parchment Chart — ${city.name}</span>
+              <span class="badge fresh">${discSet.size} / ${city.buildings.length} Mapped</span>
+            </div>
+            <div class="meta">
+              Home Lodging: <strong>${wf.home_inn_name || 'The Wayfarer\'s Rest Inn'}</strong>
+              ${wf.home_inn_street ? ` (${wf.home_inn_street})` : ''}
+            </div>
+          </div>
+
+          ${selB ? `
+            <div class="card">
+              <div class="card-header">
+                <span class="card-title">${selB.name}</span>
+                <span class="badge ${discSet.has(selB.id) ? 'fresh' : 'aging'}">${discSet.has(selB.id) ? 'Discovered' : 'Heard Of'}</span>
+              </div>
+              <div class="meta">${selB.kind} • ${selB.district} • Street: <strong>${selB.street || 'City Lane'}</strong> • Era ${selB.era_built}</div>
+              ${discSet.has(selB.id) ? `
+                <div style="margin-top:6px;display:flex;gap:6px;">
+                  <button id="map-walk-here" class="btn-primary" style="font-size:11px;">Travel to Doorstep</button>
+                  <button id="map-open-bldg" class="btn-secondary" style="font-size:11px;">Open in Notebook</button>
+                </div>
+              ` : '<div class="meta" style="margin-top:5px;"><em>Follow street signs &amp; landmarks to discover this place in person!</em></div>'}
+            </div>
+          ` : '<div class="meta">Click any inked building or rumor pin on the parchment chart to inspect it.</div>'}
+
+          <h3>Discovered Landmarks (${[...discSet].filter((id) => { const b = city.buildings[id]; return b && b.kind !== 'Residence'; }).length})</h3>
+          <div class="chip-row">
+            ${city.buildings
+              .filter((b) => discSet.has(b.id) && b.kind !== 'Residence')
+              .map((b) => `<button class="btn-secondary chip" data-map-pick="${b.id}">${b.id === homeId ? '★ ' : ''}${b.name}</button>`)
+              .join('') || '<span class="meta">Explore past North Gate to ink landmarks!</span>'}
+          </div>
+        </div>
+      </div>
+    `;
+
+    body.querySelectorAll('[data-map-pick]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.selectedMapBldgId = Number(btn.dataset.mapPick);
+        this.render();
+      });
+    });
+    body.querySelector('#map-walk-here')?.addEventListener('click', () => {
+      if (selB && this.hooks.onTeleportToBuilding) {
+        this.hooks.onTeleportToBuilding(selB);
+        this.close();
+      }
+    });
+    body.querySelector('#map-open-bldg')?.addEventListener('click', () => {
+      if (selB) this.openBuilding(selB.id);
+    });
+
+    const canvas = body.querySelector('#parchment-map-canvas');
+    if (canvas) {
+      this.drawParchmentCanvas(canvas, city, discSet, heardSet, caseSceneIds, homeId);
+    }
+  }
+
+  drawParchmentCanvas(canvas, city, discSet, heardSet, caseSceneIds, homeId) {
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(320, Math.floor(rect.width || 450));
+    const h = Math.max(320, Math.floor(rect.height || 380));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+
+    // Aged parchment paper wash
+    const grad = ctx.createRadialGradient(w * 0.5, h * 0.5, 20, w * 0.5, h * 0.5, Math.max(w, h) * 0.65);
+    grad.addColorStop(0, '#e8dab8');
+    grad.addColorStop(1, '#cbb382');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+
+    // World [-175..175] -> Canvas coords (North = -Z = UP, East = +X = RIGHT)
+    const scale = Math.min(w, h) / 340;
+    const ox = w * 0.5;
+    const oy = h * 0.5;
+    const toX = (wx) => ox + wx * scale;
+    const toY = (wz) => oy + wz * scale;
+
+    // 1. River sketch (always known geographically)
+    if (city.has_river) {
+      ctx.save();
+      ctx.beginPath();
+      for (let wx = -175; wx <= 175; wx += 8) {
+        const rz = city.river_z_offset + Math.sin(wx * 0.022) * 14.0;
+        if (wx === -175) ctx.moveTo(toX(wx), toY(rz));
+        else ctx.lineTo(toX(wx), toY(rz));
+      }
+      ctx.strokeStyle = 'rgba(72, 118, 146, 0.55)';
+      ctx.lineWidth = 14 * scale;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 2. Rough outline roads: Grand Boulevards always drawn; side lanes drawn once nearby building is discovered!
+    const discCoords = [...discSet]
+      .map((id) => city.buildings[id])
+      .filter(Boolean);
+    for (const r of city.roads || []) {
+      if (r.retired) continue;
+      const isMain = r.surface === 'boulevard';
+      const nearDisc = isMain || discCoords.some((b) => Math.hypot(b.x - (r.x1 + r.x2) * 0.5, b.z - (r.z1 + r.z2) * 0.5) < 44);
+      if (!nearDisc) continue;
+      ctx.beginPath();
+      ctx.moveTo(toX(r.x1), toY(r.z1));
+      ctx.lineTo(toX(r.x2), toY(r.z2));
+      ctx.strokeStyle = isMain ? 'rgba(84, 62, 38, 0.72)' : 'rgba(116, 90, 56, 0.52)';
+      ctx.lineWidth = Math.max(1.5, r.w * scale * 0.65);
+      ctx.stroke();
+    }
+
+    // 3. Central Plaza disc
+    ctx.beginPath();
+    ctx.arc(toX(0), toY(0), 15 * scale, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(148, 122, 86, 0.45)';
+    ctx.fill();
+    ctx.strokeStyle = '#5c4226';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // 4. City Walls outline (always visible as city boundary!)
+    for (const wl of city.walls || []) {
+      ctx.beginPath();
+      ctx.moveTo(toX(wl.x1), toY(wl.z1));
+      ctx.lineTo(toX(wl.x2), toY(wl.z2));
+      ctx.strokeStyle = wl.gate ? '#8c4b24' : '#3d2c1c';
+      ctx.lineWidth = wl.gate ? 1.5 : 3;
+      if (wl.gate) ctx.setLineDash([3, 3]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // 5. Fog-of-War Buildings: Discovered inked solid; Heard-of drawn as faint dashed ? circles!
+    this._mapHits = [];
+    for (const b of city.buildings) {
+      const isDisc = discSet.has(b.id);
+      const isHeard = heardSet.has(b.id) || (caseSceneIds.has(b.id) && heardSet.has(b.id));
+      const isHome = b.id === homeId;
+      if (!isDisc && !isHeard && !isHome) continue;
+
+      const bx = toX(b.x);
+      const by = toY(b.z);
+      const isLandmark = b.kind !== 'Residence';
+      const sz = isHome ? 6.5 : isLandmark ? 5 : 3.2;
+      this._mapHits.push({ id: b.id, x: bx, y: by, r: Math.max(8, sz + 4) });
+
+      ctx.save();
+      if (isHome) {
+        ctx.fillStyle = '#e09a1d';
+        ctx.strokeStyle = '#4a2b09';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(bx, by, 6.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      } else if (isDisc) {
+        ctx.fillStyle = b.id === this.selectedMapBldgId ? '#c97b1e' : isLandmark ? '#3b2514' : '#7a5c3c';
+        ctx.fillRect(bx - sz * 0.5, by - sz * 0.5, sz, sz);
+      } else {
+        ctx.strokeStyle = '#7c5a34';
+        ctx.setLineDash([2, 2]);
+        ctx.beginPath();
+        ctx.arc(bx, by, 5.5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#5a3d1e';
+        ctx.font = 'bold 9px Georgia, serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('?', bx, by + 3);
+      }
+
+      if (caseSceneIds.has(b.id) && (isDisc || isHeard)) {
+        ctx.strokeStyle = '#b82525';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(bx, by, 8.5, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      if (isHome || b.id === this.selectedMapBldgId) {
+        ctx.font = 'bold 10px Georgia, serif';
+        ctx.fillStyle = '#2b1b0c';
+        ctx.textAlign = 'center';
+        ctx.fillText(b.name, bx, by - 9);
+      }
+      ctx.restore();
+    }
+
+    // 6. Live Player Position Marker
+    const pos = this.hooks.getPlayerPos ? this.hooks.getPlayerPos() : null;
+    if (pos) {
+      const px = toX(pos.x);
+      const py = toY(pos.z);
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.rotate(-pos.yaw);
+      ctx.fillStyle = '#1d5fa8';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(0, 7);
+      ctx.lineTo(-5, -5);
+      ctx.lineTo(5, -5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Compass Rose (Top-Right) & Geographic Outline Labels
+    ctx.save();
+    ctx.fillStyle = '#4a3319';
+    ctx.font = 'bold 12px Georgia, serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('N', w - 26, 22);
+    ctx.fillText('▲', w - 26, 35);
+    ctx.font = 'italic 10px Georgia, serif';
+    ctx.fillStyle = 'rgba(74, 51, 25, 0.88)';
+    ctx.textAlign = 'left';
+    ctx.fillText('North Gate', toX(8), toY(-83));
+    ctx.textAlign = 'center';
+    ctx.fillText('Central Plaza', toX(0), toY(24));
+    ctx.fillText('South Bridge', toX(0), toY(115) + 12);
+    ctx.textAlign = 'right';
+    ctx.fillText('West Gate', toX(-84), toY(-8));
+    ctx.textAlign = 'left';
+    ctx.fillText('East Gate', toX(84), toY(-8));
+    ctx.restore();
+
+    canvas.onclick = (ev) => {
+      const r = canvas.getBoundingClientRect();
+      const mx = ev.clientX - r.left;
+      const my = ev.clientY - r.top;
+      for (const hit of this._mapHits) {
+        if (Math.hypot(mx - hit.x, my - hit.y) <= hit.r) {
+          this.selectedMapBldgId = hit.id;
+          this.render();
+          break;
+        }
+      }
+    };
   }
 
   renderCasesBoard(body) {

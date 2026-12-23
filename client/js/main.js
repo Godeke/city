@@ -57,6 +57,17 @@ function wsSend(obj) {
 
 const archiveUI = new ArchiveUI(document.getElementById('archive-modal'), {
   getPlayerName: () => playerNameInput.value.trim() || 'Wayfarer',
+  getPlayerPos: () => (app.activeView && app.activeView.playerPos
+    ? { x: app.activeView.playerPos.x, z: app.activeView.playerPos.z, yaw: app.activeView.playerYaw || 0 }
+    : null),
+  onTeleportToBuilding: (b) => {
+    if (app.activeView && app.activeView.teleportTo && b.door) {
+      const dx = b.x - b.door[0];
+      const dz = b.z - b.door[1];
+      app.activeView.teleportTo(b.door[0], b.door[1], Math.atan2(dx, dz));
+      showToast(`Traveled to ${b.name} (${b.street || b.district})`);
+    }
+  },
   onSaveNote: async (citizenId, note) => {
     const r = await fetch('/api/notebook/note', {
       method: 'POST',
@@ -102,6 +113,15 @@ const dialogueUI = new DialogueUI(document.getElementById('dialogue-modal'), {
   onConfrontSuspect: (caseId, suspectId, action) => {
     wsSend({ type: 'confront_suspect', case_id: caseId, suspect_id: suspectId, action });
     setTimeout(() => wsSend({ type: 'talk', citizen_id: suspectId, topic: 'case' }), 220);
+  },
+  onPayInnTab: () => wsSend({ type: 'pay_inn_tab' }),
+  onRestAtInn: () => wsSend({ type: 'rest_at_inn' }),
+  onTransferLodging: (buildingId, citizenId) => {
+    wsSend({ type: 'transfer_lodging', building_id: buildingId });
+    setTimeout(() => wsSend({ type: 'talk', citizen_id: citizenId, topic: 'greeting' }), 200);
+  },
+  onAskDirections: (citizenId, targetBuildingId) => {
+    wsSend({ type: 'ask_directions', citizen_id: citizenId, target_building_id: targetBuildingId });
   },
   onBuy: (goodId, buildingId, cartId, citizenId) => {
     wsSend({ type: 'buy', good_id: goodId, building_id: buildingId, cart_id: cartId });
@@ -211,7 +231,7 @@ async function openCityView(prefetchedCity = null, prefetchedSociety = null) {
 
   app.cityData = cityData;
   app.societySummary = socData;
-  archiveUI.setData({ books, society: socData });
+  archiveUI.setData({ books, society: socData, city: cityData });
 
   subtitleEl.textContent = `Stages 3–5 • ${cityData.name} (${cityData.buildings.length} enterable buildings • ${socData ? socData.living_count : '?'} real citizens)`;
 
@@ -225,6 +245,9 @@ async function openCityView(prefetchedCity = null, prefetchedSociety = null) {
     },
     onInspectClue: (clue) => {
       wsSend({ type: 'inspect_clue', clue_id: clue.id });
+    },
+    onRestAtBed: () => {
+      wsSend({ type: 'rest_at_inn' });
     },
     onTalkNpc: (citizenId) => wsSend({ type: 'talk', citizen_id: citizenId, topic: 'greeting' }),
     onInspectMonument: (mon) => {
@@ -289,6 +312,8 @@ async function openCityView(prefetchedCity = null, prefetchedSociety = null) {
           interactPrompt.textContent = `[E] Read Monument: ${ctx.nearest.data.name}`;
         } else if (ctx.nearest.kind === 'archive') {
           interactPrompt.textContent = `[E] Read Books in ${ctx.nearest.data.name}`;
+        } else if (ctx.nearest.kind === 'home_bed') {
+          interactPrompt.textContent = `[E] Rest in Your Rented Bed — ${ctx.nearest.data.name}`;
         }
       } else if (ctx.building) {
         interactPrompt.textContent = `Inside ${ctx.building.name} (${ctx.building.kind}, Era ${ctx.building.era_built})`;
@@ -316,26 +341,28 @@ function renderCityHud() {
   const clock = lv ? lv.clock : `Y${app.cityData.current_year} • Spring • 09:00`;
   const scale = lv ? lv.time_scale : 1;
 
-  // Find key workplace & civic landmark doorsteps (standing 1.2m outside facing the door!)
-  const findB = (kind) => app.cityData.buildings.find((b) => b.kind === kind);
-  const doorStop = (label, kind) => {
-    const b = findB(kind);
-    if (!b) return null;
+  // Discover-to-Unlock Fast Travel: starts with ONLY North Gate & Home Inn, unlocking landmarks as you explore!
+  const discSet = new Set(me?.discovered_buildings || []);
+  const homeInnB = me && me.home_inn_id !== null && me.home_inn_id !== undefined
+    ? app.cityData.buildings.find((b) => b.id === me.home_inn_id)
+    : app.cityData.buildings.find((b) => b.kind === 'Tavern' && b.name.includes('Wayfarer'));
+  const doorStopOf = (label, b) => {
+    if (!b || !b.door) return null;
     const dx = b.x - b.door[0];
     const dz = b.z - b.door[1];
     return [label, b.door[0], b.door[1], Math.atan2(dx, dz)];
   };
-  const cart = (app.cityData.fixtures || []).find((f) => f.kind === 'food_cart');
   const landmarks = [
-    ['Central Plaza', 0, 10, Math.PI],
-    doorStop('Keep (Council)', 'Keep'),
-    doorStop('Guild Hall', 'Guild Hall'),
-    cart ? ['Food Cart', cart.x + Math.sin(cart.r) * 2.2, cart.z + Math.cos(cart.r) * 2.2, cart.r + Math.PI] : null,
-    doorStop('Smithy', 'Smithy'),
-    doorStop('Bakery', 'Bakery'),
-    doorStop('Tavern', 'Tavern'),
-    doorStop('Grand Archive', 'Civic Archive'),
+    ['North Gate', 0, -94, 0],
+    homeInnB ? doorStopOf('★ Home Inn', homeInnB) : null,
   ].filter(Boolean);
+  for (const b of app.cityData.buildings) {
+    if (!discSet.has(b.id) || b.kind === 'Residence' || (homeInnB && b.id === homeInnB.id)) continue;
+    if (landmarks.length >= 10) break;
+    const shortLabel = b.name.length > 18 ? b.kind : b.name;
+    landmarks.push(doorStopOf(shortLabel, b));
+  }
+  const atHomeInn = homeInnB && app.insideBuildingId === homeInnB.id;
 
   leftPanel.innerHTML = `
     <h2>${app.cityData.name}</h2>
@@ -357,6 +384,7 @@ function renderCityHud() {
     <div class="stat-row"><span>Status</span><strong>${me ? me.writ_tier : 'Unregistered Outsider'}</strong></div>
     <div class="stat-row"><span>Civic Writ Standing</span><strong>${me ? me.writ_standing : 10}/100</strong></div>
     <div class="stat-row"><span>Silver Purse</span><strong>${me ? me.coin : 35}s</strong></div>
+    <div class="stat-row"><span>Home Lodging</span><strong>${homeInnB ? homeInnB.name : 'Wayfarer\'s Rest Inn'}</strong></div>
     <div class="stat-row"><span>Weekly Inn Tab</span><strong style="${me && me.sleeping_rough ? 'color:var(--danger);' : ''}">${me ? (me.weekly_tab === 0 ? 'Citizen Cottage (0s)' : me.sleeping_rough ? `OVERDUE (${me.weekly_tab}s)` : `${me.weekly_tab}s (in ${me.days_until_tab}d)`) : '18s (in 1d)'}</strong></div>
     <div class="stat-row"><span>Hunger / Stamina</span><strong>${me ? Math.round(me.hunger) : 18}% / ${me ? Math.round(me.stamina) : 100}%</strong></div>
     <div class="bar-track"><div class="bar-fill" style="width:${me ? Math.max(4, 100 - me.hunger) : 82}%"></div></div>
@@ -366,14 +394,17 @@ function renderCityHud() {
         ${me.suspicion > 1 ? ` • Watch Suspicion ${Math.round(me.suspicion)}%` : ''}
       </div>
     ` : ''}
-    <div style="margin-top:8px;display:flex;gap:5px;flex-wrap:wrap;">
-      <button id="btn-open-cases" class="btn-primary" style="flex:1;">Cases (${lv ? lv.open_cases_count ?? 2 : 2}) [J]</button>
-      <button id="btn-cam-toggle" class="btn-secondary" title="Toggle 1st/3rd Person">Cam [V]</button>
+    <div style="margin-top:8px;display:grid;grid-template-columns:1fr 1.15fr auto;gap:5px;">
+      <button id="btn-open-map" class="btn-secondary" style="padding:6px 5px;font-size:11.5px;min-width:0;">City Map</button>
+      <button id="btn-open-cases" class="btn-primary" style="padding:6px 5px;font-size:11.5px;min-width:0;" title="Open Case Board &amp; Notebook [J]">Cases (${lv ? lv.open_cases_count ?? 2 : 2})</button>
+      <button id="btn-cam-toggle" class="btn-secondary" style="padding:6px 7px;font-size:11.5px;" title="Toggle 1st/3rd Person [V]">Cam</button>
     </div>
-    <div style="margin-top:5px;display:flex;gap:5px;">
-      ${me && me.weekly_tab > 0 ? `<button id="btn-pay-tab" class="btn-secondary" style="flex:1;font-size:11px;">Pay Inn (${me.weekly_tab}s)</button>` : ''}
-      <button id="btn-rest-inn" class="btn-secondary" style="flex:1;font-size:11px;">Rest at Inn</button>
-    </div>
+    ${atHomeInn ? `
+      <div style="margin-top:5px;display:flex;gap:5px;">
+        ${me && me.weekly_tab > 0 ? `<button id="btn-pay-tab" class="btn-primary" style="flex:1;font-size:11px;">Pay Inn (${me.weekly_tab}s)</button>` : ''}
+        <button id="btn-rest-inn" class="btn-secondary" style="flex:1;font-size:11px;">Rest in Bed [E]</button>
+      </div>
+    ` : `<div class="meta" style="margin-top:4px;">Visit <strong>${homeInnB ? homeInnB.name : 'your Inn'}</strong> (${homeInnB?.street || 'Northgate Avenue'}) to pay tab or rest.</div>`}
 
     <h3>Satchel</h3>
     ${me && me.inventory.length > 0
@@ -415,17 +446,19 @@ function renderCityHud() {
       </div>
     ` : ''}
 
-    <h3>Quick Waypoints</h3>
+    <h3>Discovered Landmarks (${landmarks.length})</h3>
     <div class="overlay-grid">
       ${landmarks
         .map(([label, lx, lz, lyaw]) => `<button class="btn-secondary" data-tp="${lx},${lz},${lyaw ?? ''}">${label}</button>`)
         .join('')}
     </div>
+    <div class="meta" style="margin-top:4px;">Walk past shops &amp; halls or follow street signs to unlock more landmarks.</div>
   `;
 
   leftPanel.querySelectorAll('[data-scale]').forEach((b) => {
     b.addEventListener('click', () => wsSend({ type: 'set_timescale', scale: Number(b.dataset.scale) }));
   });
+  leftPanel.querySelector('#btn-open-map')?.addEventListener('click', () => archiveUI.toggle('map'));
   leftPanel.querySelector('#btn-open-cases').addEventListener('click', () => archiveUI.toggle('cases'));
   leftPanel.querySelector('#btn-pay-tab')?.addEventListener('click', () => wsSend({ type: 'pay_inn_tab' }));
   leftPanel.querySelector('#btn-rest-inn')?.addEventListener('click', () => wsSend({ type: 'rest_at_inn' }));

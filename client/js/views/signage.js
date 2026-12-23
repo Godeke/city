@@ -449,3 +449,118 @@ export function buildBuildingSignage(b, w, d, doorH) {
 
   return grp;
 }
+
+/**
+ * Build a physical 3D carved wooden directional Fingerpost or Corner Street-Name Post!
+ */
+export function buildSignpostMesh(sp) {
+  const grp = new THREE.Group();
+  grp.position.set(sp.x, sp.y, sp.z);
+
+  const isFinger = sp.kind === 'fingerpost';
+  const postH = isFinger ? 3.55 : 2.85;
+  const post = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.085, 0.11, postH, 7),
+    darkWoodEdgeMat
+  );
+  post.position.y = postH * 0.5;
+  grp.add(post);
+
+  // Stone base plinth + iron cap
+  const plinth = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.24, 0.28, 0.34, 6),
+    new THREE.MeshStandardMaterial({ color: 0x8f8a82, roughness: 0.92 })
+  );
+  plinth.position.y = 0.17;
+  grp.add(plinth);
+
+  const cap = new THREE.Mesh(new THREE.ConeGeometry(0.13, 0.2, 6), ironMat);
+  cap.position.y = postH + 0.1;
+  grp.add(cap);
+
+  const arms = sp.arms || [];
+  arms.forEach((arm, idx) => {
+    const cv = document.createElement('canvas');
+    cv.width = 384;
+    cv.height = 84;
+    const ctx = cv.getContext('2d');
+    ctx.fillStyle = isFinger ? '#4a311c' : '#2c2218';
+    ctx.fillRect(0, 0, cv.width, cv.height);
+    ctx.strokeStyle = isFinger ? '#c8a35c' : '#96a8ba';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(4, 4, cv.width - 8, cv.height - 8);
+
+    const text = isFinger ? `${arm.label}  ▸` : arm.label;
+    let fs = 30;
+    ctx.font = `700 ${fs}px Georgia, serif`;
+    while (ctx.measureText(text).width > 346 && fs > 17) {
+      fs -= 2;
+      ctx.font = `700 ${fs}px Georgia, serif`;
+    }
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#18100a';
+    ctx.fillText(text, 194, 44);
+    ctx.fillStyle = isFinger ? '#f5dca0' : '#d8e4ef';
+    ctx.fillText(text, 192, 42);
+
+    const tex = new THREE.CanvasTexture(cv);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const faceMat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.78 });
+    const mats = [darkWoodEdgeMat, darkWoodEdgeMat, darkWoodEdgeMat, darkWoodEdgeMat, faceMat, faceMat];
+
+    const armLen = isFinger ? 1.38 : 1.24;
+    const armH = 0.28;
+    const holder = new THREE.Group();
+    holder.position.y = postH - 0.36 - idx * 0.34;
+    holder.rotation.y = arm.yaw || 0;
+
+    const plank = new THREE.Mesh(new THREE.BoxGeometry(armLen, armH, 0.06), mats);
+    plank.position.x = isFinger ? armLen * 0.5 + 0.04 : 0;
+    holder.add(plank);
+
+    if (isFinger) {
+      // Pointed arrow tip on the far end (+X)
+      const tip = new THREE.Mesh(new THREE.ConeGeometry(armH * 0.52, 0.22, 4), darkWoodEdgeMat);
+      tip.rotation.z = -Math.PI / 2;
+      tip.rotation.x = Math.PI / 4;
+      tip.position.x = armLen + 0.14;
+      holder.add(tip);
+    }
+    grp.add(holder);
+  });
+
+  return grp;
+}
+
+/**
+ * Warm glowing wrought-iron doorway lantern mounted beside the Wayfarer's current Home Inn (or Citizen's Writ Cottage)!
+ */
+export function buildHomeInnLantern() {
+  const grp = new THREE.Group();
+  const arm = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 0.55), ironMat);
+  arm.position.set(0, 0.28, 0.27);
+  grp.add(arm);
+
+  const cage = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.14, 0.11, 0.32, 6),
+    new THREE.MeshStandardMaterial({
+      color: 0xffd27a,
+      emissive: 0xffa62b,
+      emissiveIntensity: 1.5,
+      roughness: 0.3,
+    })
+  );
+  cage.position.set(0, 0.04, 0.48);
+  grp.add(cage);
+
+  const roof = new THREE.Mesh(new THREE.ConeGeometry(0.19, 0.14, 6), ironMat);
+  roof.position.set(0, 0.24, 0.48);
+  grp.add(roof);
+
+  const light = new THREE.PointLight(0xffb84d, 2.2, 16, 1.5);
+  light.position.set(0, 0.04, 0.55);
+  grp.add(light);
+
+  return grp;
+}

@@ -128,7 +128,10 @@ pub struct WayfarerStatus {
     pub writ_standing: i32,          // 0..=100
     pub inn_paid_until_abs_day: u32, // absolute day through which Tavern lodging is paid
     pub sleeping_rough: bool,
+    pub home_inn_id: Option<usize>,  // Assigned physical Tavern where you rent a bed (defaults to Wayfarer's Rest Inn)
     pub owned_cottage_id: Option<usize>,
+    pub discovered_buildings: Vec<usize>, // Physically explored buildings (Fog-of-War Parchment Map + Fast Travel!)
+    pub heard_buildings: Vec<usize>,      // Buildings heard about via NPC directions (dashed ? pin on Parchment Map!)
     pub cases_solved: u32,
     pub cases_compromised: u32,
     pub watch_fines_paid: i32,
@@ -141,11 +144,33 @@ impl WayfarerStatus {
             // Starts with 1 day of lodging credit so the first 5-day tab falls due on Day 15!
             inn_paid_until_abs_day: cur_abs_day + 1,
             sleeping_rough: false,
+            home_inn_id: None,
             owned_cottage_id: None,
+            discovered_buildings: Vec::new(),
+            heard_buildings: Vec::new(),
             cases_solved: 0,
             cases_compromised: 0,
             watch_fines_paid: 0,
         }
+    }
+
+    pub fn new_for_city(cur_abs_day: u32, city: &City) -> Self {
+        let mut s = Self::new(cur_abs_day);
+        let default_inn = city
+            .buildings
+            .iter()
+            .find(|b| b.kind == BuildingKind::Tavern && b.name.contains("Wayfarer"))
+            .or_else(|| city.buildings.iter().find(|b| b.kind == BuildingKind::Tavern))
+            .map(|b| b.id);
+        s.home_inn_id = default_inn;
+        if let Some(id) = default_inn {
+            s.discovered_buildings.push(id);
+        }
+        s
+    }
+
+    pub fn active_lodging_id(&self) -> Option<usize> {
+        self.owned_cottage_id.or(self.home_inn_id)
     }
 
     pub fn writ_tier(&self) -> &'static str {
@@ -167,6 +192,83 @@ impl WayfarerStatus {
             18
         }
     }
+}
+
+/// Generate authentic pre-industrial landmark directions from `(from_x, from_z)` to `target_bid`.
+pub fn build_landmark_directions(from_x: f32, from_z: f32, target_bid: usize, city: &City) -> String {
+    let Some(b) = city.buildings.get(target_bid) else {
+        return "I can't say I know where that place stands, traveler.".into();
+    };
+    let dx = b.x - from_x;
+    let dz = b.z - from_z;
+    let dist = (dx * dx + dz * dz).sqrt();
+
+    if dist < 20.0 {
+        return format!(
+            "Why, {} is practically right beside us on {}! Just look for the entrance nearby.",
+            b.name, b.street_name
+        );
+    }
+
+    // Compass bearing (Note: -Z is North, +Z is South, +X is East, -X is West)
+    let bearing = if dz.abs() > dx.abs() * 2.2 {
+        if dz < 0.0 { "due north" } else { "due south" }
+    } else if dx.abs() > dz.abs() * 2.2 {
+        if dx > 0.0 { "due east" } else { "due west" }
+    } else {
+        match (dz < 0.0, dx > 0.0) {
+            (true, true) => "northeast",
+            (true, false) => "northwest",
+            (false, true) => "southeast",
+            (false, false) => "southwest",
+        }
+    };
+
+    let from_in_walls = (from_x * from_x + from_z * from_z).sqrt() < 82.0;
+    let to_in_walls = (b.x * b.x + b.z * b.z).sqrt() < 82.0;
+    let gate_hint = if !from_in_walls && to_in_walls {
+        " Pass inside through the city gates toward Central Plaza first."
+    } else if from_in_walls && !to_in_walls {
+        if b.z < -80.0 {
+            " Head out through the North Gate along Northgate Avenue."
+        } else if b.z > 80.0 {
+            " Head out through the South Gate down Southbridge Avenue."
+        } else if b.x > 80.0 {
+            " Leave through the East Gate down Eastmarket Road."
+        } else {
+            " Leave through the West Gate down Westforge Road."
+        }
+    } else {
+        ""
+    };
+
+    let river_hint = if city.has_river && ((from_z < 105.0 && b.z > 112.0) || (from_z > 112.0 && b.z < 105.0)) {
+        " You'll need to cross the stone South Bridge over the river."
+    } else {
+        ""
+    };
+
+    let emblem = match b.kind {
+        BuildingKind::Tavern => "Look for the hanging tankard sign by the door.",
+        BuildingKind::Bakery => "Watch for the hanging bread-loaf emblem.",
+        BuildingKind::Smithy => "Listen for the forge hammer and watch for the hanging anvil sign.",
+        BuildingKind::Apothecary => "Look for the mortar-and-herbs sign hanging beside the lintel.",
+        BuildingKind::MarketHall => "You'll spot the brass merchant scales over the entrance.",
+        BuildingKind::Weaver => "Watch for the dyed shuttle sign hanging outside.",
+        BuildingKind::Carpenter => "Look for the carpenter's saw emblem.",
+        BuildingKind::Guardhouse => "Look for the iron Watch shield hanging by the door.",
+        BuildingKind::Archive | BuildingKind::School => "Watch for the parchment scroll & quill sign.",
+        BuildingKind::GuildHall => "Look for the golden guild compass crest.",
+        BuildingKind::Keep => "You can't miss the crowned stone ramparts of the Keep.",
+        BuildingKind::Warehouse => "Look for the hooped cargo-barrel sign.",
+        _ => "Check the carved wooden address plaque above the lintel.",
+    };
+
+    let walk_feel = if dist < 55.0 { "a short walk" } else if dist < 115.0 { "a brisk walk" } else { "a fair trek" };
+    format!(
+        "{} stands {walk_feel} {bearing} in the {}, right along {}.{}{river_hint} {emblem}",
+        b.name, b.district, b.street_name, gate_hint
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -225,6 +327,65 @@ impl MysteryEngine {
         self.wayfarers
             .entry(name.to_string())
             .or_insert_with(|| WayfarerStatus::new(cur_abs))
+    }
+
+    pub fn wayfarer_mut_city(&mut self, name: &str, cur_abs: u32, city: &City) -> &mut WayfarerStatus {
+        let wf = self
+            .wayfarers
+            .entry(name.to_string())
+            .or_insert_with(|| WayfarerStatus::new_for_city(cur_abs, city));
+        if wf.home_inn_id.is_none() {
+            let def_inn = city
+                .buildings
+                .iter()
+                .find(|b| b.kind == BuildingKind::Tavern && b.name.contains("Wayfarer"))
+                .or_else(|| city.buildings.iter().find(|b| b.kind == BuildingKind::Tavern))
+                .map(|b| b.id);
+            wf.home_inn_id = def_inn;
+            if let Some(id) = def_inn {
+                if !wf.discovered_buildings.contains(&id) {
+                    wf.discovered_buildings.push(id);
+                }
+            }
+        }
+        wf
+    }
+
+    pub fn discover_building(&mut self, player_name: &str, bid: usize, cur_abs: u32, city: &City) -> bool {
+        let wf = self.wayfarer_mut_city(player_name, cur_abs, city);
+        wf.heard_buildings.retain(|&id| id != bid);
+        if !wf.discovered_buildings.contains(&bid) {
+            wf.discovered_buildings.push(bid);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn hear_of_building(&mut self, player_name: &str, bid: usize, cur_abs: u32, city: &City) {
+        let wf = self.wayfarer_mut_city(player_name, cur_abs, city);
+        if !wf.discovered_buildings.contains(&bid) && !wf.heard_buildings.contains(&bid) {
+            wf.heard_buildings.push(bid);
+        }
+    }
+
+    pub fn transfer_lodging(&mut self, player_name: &str, tavern_bid: usize, cur_abs: u32, city: &City) -> Result<String, String> {
+        let b = city.buildings.get(tavern_bid).ok_or_else(|| "Inn not found.".to_string())?;
+        if b.kind != BuildingKind::Tavern {
+            return Err("You can only rent a bed at a Tavern or Inn.".into());
+        }
+        let wf = self.wayfarer_mut_city(player_name, cur_abs, city);
+        if wf.home_inn_id == Some(tavern_bid) {
+            return Ok(format!("You already keep your rented room at {}.", b.name));
+        }
+        wf.home_inn_id = Some(tavern_bid);
+        if !wf.discovered_buildings.contains(&tavern_bid) {
+            wf.discovered_buildings.push(tavern_bid);
+        }
+        Ok(format!(
+            "Moved your lodging to {} on {}! Your warm doorway lantern now marks its entrance.",
+            b.name, b.street_name
+        ))
     }
 
     pub fn open_cases_count(&self) -> usize {
@@ -1011,9 +1172,10 @@ impl MysteryEngine {
     // ========================================================================
 
     pub fn wayfarer_json(&self, player_name: &str, city: &City, cur_abs: u32) -> Json {
-        let def = WayfarerStatus::new(cur_abs);
+        let def = WayfarerStatus::new_for_city(cur_abs, city);
         let wf = self.wayfarers.get(player_name).unwrap_or(&def);
         let days_left = wf.inn_paid_until_abs_day.saturating_sub(cur_abs);
+        let lodg_id = wf.active_lodging_id();
         let mut o = Json::obj();
         o.push_kv("writ_tier", Json::str(wf.writ_tier()));
         o.push_kv("writ_standing", Json::Int(wf.writ_standing as i64));
@@ -1022,6 +1184,15 @@ impl MysteryEngine {
         o.push_kv("sleeping_rough", Json::Bool(wf.sleeping_rough));
         o.push_kv("cases_solved", Json::Int(wf.cases_solved as i64));
         o.push_kv("cases_compromised", Json::Int(wf.cases_compromised as i64));
+        o.push_kv("home_inn_id", lodg_id.map(|id| Json::Int(id as i64)).unwrap_or(Json::Null));
+        o.push_kv(
+            "home_inn_name",
+            lodg_id.and_then(|id| city.buildings.get(id)).map(|b| Json::str(&b.name)).unwrap_or(Json::Null),
+        );
+        o.push_kv(
+            "home_inn_street",
+            lodg_id.and_then(|id| city.buildings.get(id)).map(|b| Json::str(&b.street_name)).unwrap_or(Json::Null),
+        );
         o.push_kv(
             "cottage_name",
             wf.owned_cottage_id
@@ -1029,6 +1200,8 @@ impl MysteryEngine {
                 .map(|b| Json::str(&b.name))
                 .unwrap_or(Json::Null),
         );
+        o.push_kv("discovered_buildings", Json::arr(wf.discovered_buildings.iter().map(|&id| Json::Int(id as i64)).collect()));
+        o.push_kv("heard_buildings", Json::arr(wf.heard_buildings.iter().map(|&id| Json::Int(id as i64)).collect()));
         o
     }
 
@@ -1114,11 +1287,11 @@ impl MysteryEngine {
     }
 
     // ========================================================================
-    // Binary Snapshot Persistence ("MYS1")
+    // Binary Snapshot Persistence ("MYS2", backward compatible with "MYS1")
     // ========================================================================
 
     pub fn write_binary(&self, w: &mut BinWriter) {
-        w.write_u32(0x4D59_5331); // Magic "MYS1"
+        w.write_u32(0x4D59_5332); // Magic "MYS2"
         w.write_u32(self.next_case_id);
         w.write_u32(self.next_clue_id);
 
@@ -1132,6 +1305,12 @@ impl MysteryEngine {
             w.write_u32(wf.cases_solved);
             w.write_u32(wf.cases_compromised);
             w.write_i32(wf.watch_fines_paid);
+            // MYS2 fields
+            w.write_i32(wf.home_inn_id.map(|v| v as i32).unwrap_or(-1));
+            w.write_u32(wf.discovered_buildings.len() as u32);
+            for &bid in &wf.discovered_buildings { w.write_u32(bid as u32); }
+            w.write_u32(wf.heard_buildings.len() as u32);
+            for &bid in &wf.heard_buildings { w.write_u32(bid as u32); }
         }
 
         w.write_u32(self.cases.len() as u32);
@@ -1185,9 +1364,10 @@ impl MysteryEngine {
             Ok(m) => m,
             Err(_) => return Ok(()),
         };
-        if magic != 0x4D59_5331 {
+        if magic != 0x4D59_5331 && magic != 0x4D59_5332 {
             return Ok(());
         }
+        let is_v2 = magic == 0x4D59_5332;
         self.next_case_id = r.read_u32()?;
         self.next_clue_id = r.read_u32()?;
 
@@ -1202,11 +1382,25 @@ impl MysteryEngine {
             let solved = r.read_u32()?;
             let comp = r.read_u32()?;
             let fines = r.read_i32()?;
+            let mut home_inn_id = None;
+            let mut discovered_buildings = Vec::new();
+            let mut heard_buildings = Vec::new();
+            if is_v2 {
+                let hi = r.read_i32()?;
+                if hi >= 0 { home_inn_id = Some(hi as usize); }
+                let nd = r.read_u32()? as usize;
+                for _ in 0..nd { discovered_buildings.push(r.read_u32()? as usize); }
+                let nh = r.read_u32()? as usize;
+                for _ in 0..nh { heard_buildings.push(r.read_u32()? as usize); }
+            }
             self.wayfarers.insert(name, WayfarerStatus {
                 writ_standing: ws,
                 inn_paid_until_abs_day: paid,
                 sleeping_rough: rough,
+                home_inn_id,
                 owned_cottage_id: if cot >= 0 { Some(cot as usize) } else { None },
+                discovered_buildings,
+                heard_buildings,
                 cases_solved: solved,
                 cases_compromised: comp,
                 watch_fines_paid: fines,
@@ -1355,7 +1549,7 @@ mod tests {
         assert!(msg.contains("Paid"));
         assert!(coin < 35);
 
-        // Binary MYS1 roundtrip preserves solved cases & wayfarer status
+        // Binary MYS2 roundtrip preserves solved cases & wayfarer status
         let mut w = BinWriter::new();
         live.mysteries.write_binary(&mut w);
         let bytes = w.into_bytes();
@@ -1363,5 +1557,65 @@ mod tests {
         let mut copy = MysteryEngine::init(&c, &s, &live.politics, live.year, live.day_of_year, &mut Rng::from_seed(1));
         copy.read_binary_into(&mut br).unwrap();
         assert_eq!(copy.wayfarers.get("WayfarerA").map(|w| w.cases_solved), Some(1));
+    }
+
+    #[test]
+    fn diegetic_wayfinding_named_streets_physical_inn_and_directions_work() {
+        let p = Planet::generate(4242, 3);
+        let r = RegionHistory::generate(&p, 0);
+        let c = City::generate(&r, r.flagship_settlement_id);
+        let s = Society::generate(&p, &r, &c);
+        let mut live = LiveWorld::new(&c, &s);
+
+        // 1. Named streets on every road and building, plus physical 3D signposts
+        assert!(c.roads.iter().all(|rd| !rd.street_name.is_empty()), "Every road must have a street name");
+        assert!(c.buildings.iter().all(|b| !b.street_name.is_empty()), "Every building must have a street name");
+        assert!(c.signposts.len() >= 10, "Expected at least 10 physical signposts");
+        assert!(c.signposts.iter().any(|sp| sp.kind == "fingerpost"));
+        assert!(c.signposts.iter().any(|sp| sp.kind == "street_post"));
+
+        // 2. Player spawns with Home Inn = Wayfarer's Rest Inn (already discovered)
+        let pid: u64 = 1;
+        let _agent = live.add_player(pid, "Seeker".into(), &c);
+        let cur_abs = abs_day(live.year, live.day_of_year);
+        let home_id = live.mysteries.wayfarer_mut_city("Seeker", cur_abs, &c).active_lodging_id().expect("Home inn expected");
+        let home_b = &c.buildings[home_id];
+        assert!(home_b.name.contains("Wayfarer's Rest"), "Default home inn should be Wayfarer's Rest, got {}", home_b.name);
+
+        // 3. Paying inn tab or resting while far away (e.g., Central Plaza) is rejected with street guidance
+        live.players.get_mut(&pid).unwrap().x = 0.0;
+        live.players.get_mut(&pid).unwrap().z = 0.0;
+        let far_err = live.pay_inn_tab_for_player(pid, &c).unwrap_err();
+        assert!(far_err.contains(&home_b.name), "Far error should guide player to Home Inn: {far_err}");
+
+        // Standing at the Home Inn succeeds
+        live.players.get_mut(&pid).unwrap().x = home_b.x;
+        live.players.get_mut(&pid).unwrap().z = home_b.z;
+        let ok_pay = live.pay_inn_tab_for_player(pid, &c).unwrap();
+        assert!(ok_pay.contains("Paid"));
+        let ok_rest = live.rest_at_inn_for_player(pid, &c).unwrap();
+        assert!(ok_rest.contains(&home_b.name));
+
+        // 4. Ask Directions returns landmark guidance and pins target in heard_buildings
+        let target_b = c.buildings.iter().find(|b| b.id != home_id && b.kind == BuildingKind::MarketHall)
+            .or_else(|| c.buildings.iter().find(|b| b.id != home_id))
+            .unwrap();
+        let npc_id = s.citizens.iter().find(|ct| ct.is_alive()).unwrap().id;
+        let dir_payload = live.ask_directions_for_player(pid, npc_id, target_b.id, &c, &s).unwrap();
+        assert!(dir_payload.text.contains(&target_b.street_name), "Directions should cite street name: {}", dir_payload.text);
+        let wf = live.mysteries.wayfarers.get("Seeker").unwrap();
+        assert!(wf.heard_buildings.contains(&target_b.id), "Asking directions should pin target on parchment map");
+
+        // 5. MYS2 binary snapshot roundtrip preserves home_inn_id, discovered & heard buildings
+        let mut w = BinWriter::new();
+        live.mysteries.write_binary(&mut w);
+        let bytes = w.into_bytes();
+        let mut br = BinReader::new(&bytes).unwrap();
+        let mut copy = MysteryEngine::init(&c, &s, &live.politics, live.year, live.day_of_year, &mut Rng::from_seed(2));
+        copy.read_binary_into(&mut br).unwrap();
+        let wf_copy = copy.wayfarers.get("Seeker").unwrap();
+        assert_eq!(wf_copy.home_inn_id, Some(home_id));
+        assert!(wf_copy.discovered_buildings.contains(&home_id));
+        assert!(wf_copy.heard_buildings.contains(&target_b.id));
     }
 }

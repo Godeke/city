@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::sim::economy::{CityEconomy, HaulOrder, good_def};
-use crate::sim::mysteries::{CaseStatus, MysteryEngine};
+use crate::sim::mysteries::{CaseStatus, MysteryEngine, build_landmark_directions};
 use crate::sim::politics::{ActiveFavor, CityPolitics, EdictKind, GoalKind, abs_day};
 use crate::sim::stage2_region::RegionHistory;
 use crate::sim::stage3_city::{BuildingKind, City, FixtureKind};
@@ -197,6 +197,10 @@ pub struct DialoguePayload {
     pub deliverable_favors: Vec<ActiveFavor>,
     pub notebook_updates: Vec<String>,
     pub confront_cases: Vec<(u32, String, i32, bool)>, // (case_id, title, hush_bribe, confessed)
+    pub lodging_tavern_id: Option<usize>,              // Some(bid) if speaker is a Tavernkeeper
+    pub lodging_tavern_name: Option<String>,
+    pub is_home_inn: bool,
+    pub direction_targets: Vec<(usize, String)>,       // (building_id, label) for Ask Directions!
 }
 
 /// Pluggable dialogue phrasing interface: defaults to 100% deterministic offline phrasing
@@ -838,7 +842,7 @@ impl LiveWorld {
             trespass_building: None,
         };
         let cur_abs = abs_day(self.year, self.day_of_year);
-        self.mysteries.wayfarer_mut(&p.name, cur_abs);
+        self.mysteries.wayfarer_mut_city(&p.name, cur_abs, city);
         self.players.insert(id, p.clone());
         self.push_feed(format!("{} arrived through the North Gate as a traveler.", p.name));
         p
@@ -886,16 +890,27 @@ impl LiveWorld {
         let global_hour = (cur_min / 60.0) % 24.0;
         let move_speed = (2.6 * (1.0 + (self.time_scale - 1.0).max(0.0) * 0.35)).min(9.0);
 
-        // Player hunger, stamina, and Light Stealth / Trespassing detection!
+        // Player hunger, stamina, Fog-of-War proximity map discovery, and Light Stealth / Trespassing detection!
         let mut caught_events: Vec<(u64, String, usize)> = Vec::new();
         for p in self.players.values_mut() {
             p.hunger = (p.hunger + dt_game_min * 0.035).min(100.0);
-            let wf = self.mysteries.wayfarer_mut(&p.name, cur_abs);
+            let wf = self.mysteries.wayfarer_mut_city(&p.name, cur_abs, city);
             let rough = wf.sleeping_rough;
             let owned_cot = wf.owned_cottage_id;
             let licensed = wf.writ_standing >= 40;
             if rough {
                 p.stamina = (p.stamina - dt_game_min * 0.08).max(15.0);
+            }
+
+            // Fog-of-War Parchment Map: physically walking within ~22m of any building sketches it into your map!
+            for b in &city.buildings {
+                let d2 = (b.door_x - p.x).powi(2) + (b.door_z - p.z).powi(2);
+                if d2 <= 22.0 * 22.0 || b.contains_world(p.x, p.z) {
+                    if !wf.discovered_buildings.contains(&b.id) {
+                        wf.discovered_buildings.push(b.id);
+                    }
+                    wf.heard_buildings.retain(|&id| id != b.id);
+                }
             }
 
             // Detect if player is inside a private residence or after-hours closed shop!
@@ -2368,6 +2383,35 @@ impl LiveWorld {
             .map(|c| (c.id, c.title.clone(), c.hush_bribe_coin, c.confessed))
             .collect();
 
+        // Build Ask Directions targets (Home Inn + Open Case Crime Scenes + Key Civic Halls)
+        let wf_lodg = self.mysteries.wayfarer_mut_city(&player_name, cur_abs, city).active_lodging_id();
+        let mut direction_targets: Vec<(usize, String)> = Vec::new();
+        if let Some(hid) = wf_lodg {
+            direction_targets.push((hid, format!("My Lodging ({})", city.buildings[hid].name)));
+        }
+        for c in &self.mysteries.cases {
+            if c.status == CaseStatus::Open && !direction_targets.iter().any(|(id, _)| *id == c.crime_scene_id) {
+                direction_targets.push((c.crime_scene_id, format!("Case Scene: {}", city.buildings[c.crime_scene_id].name)));
+            }
+        }
+        for kind in [BuildingKind::Keep, BuildingKind::GuildHall, BuildingKind::Archive, BuildingKind::MarketHall, BuildingKind::Guardhouse, BuildingKind::Bakery, BuildingKind::Smithy] {
+            if let Some(b) = city.buildings.iter().find(|b| b.kind == kind) {
+                if !direction_targets.iter().any(|(id, _)| *id == b.id) {
+                    direction_targets.push((b.id, b.name.clone()));
+                }
+            }
+        }
+
+        let (lodging_tavern_id, lodging_tavern_name, is_home_inn) = if citizen.profession == Profession::Tavernkeeper {
+            if let Some(wid) = citizen.workplace_id {
+                (Some(wid), Some(city.buildings[wid].name.clone()), wf_lodg == Some(wid))
+            } else {
+                (None, None, false)
+            }
+        } else {
+            (None, None, false)
+        };
+
         Some(DialoguePayload {
             citizen_id,
             speaker_name: citizen.full_name(),
@@ -2397,7 +2441,40 @@ impl LiveWorld {
             deliverable_favors,
             notebook_updates,
             confront_cases,
+            lodging_tavern_id,
+            lodging_tavern_name,
+            is_home_inn,
+            direction_targets,
         })
+    }
+
+    pub fn ask_directions_for_player(
+        &mut self,
+        player_id: u64,
+        citizen_id: usize,
+        target_bid: usize,
+        city: &City,
+        society: &Society,
+    ) -> Option<DialoguePayload> {
+        let mut dlg = self.talk_to_npc(player_id, citizen_id, "directions", city, society)?;
+        let (sx, sz) = self
+            .agents
+            .iter()
+            .find(|a| a.citizen_id == citizen_id)
+            .map(|a| (a.x, a.z))
+            .unwrap_or((0.0, 0.0));
+        let pname = self
+            .players
+            .get(&player_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Wayfarer".into());
+        let cur_abs = abs_day(self.year, self.day_of_year);
+        self.mysteries.hear_of_building(&pname, target_bid, cur_abs, city);
+        dlg.text = build_landmark_directions(sx, sz, target_bid, city);
+        if let Some(b) = city.buildings.get(target_bid) {
+            dlg.notebook_updates.push(format!("Pinned '{}' ({}) on your Parchment Map", b.name, b.street_name));
+        }
+        Some(dlg)
     }
 
     pub fn set_player_sneak(&mut self, player_id: u64, sneaking: bool) {
@@ -2416,22 +2493,60 @@ impl LiveWorld {
         Ok(format!("Evidence Found — {title}: {deduction}"))
     }
 
-    pub fn pay_inn_tab_for_player(&mut self, player_id: u64) -> Result<String, String> {
+    /// Physical Home Inn requirement: player must be inside or right outside their Home Inn (or Cottage) to pay tab!
+    pub fn pay_inn_tab_for_player(&mut self, player_id: u64, city: &City) -> Result<String, String> {
         let cur_abs = abs_day(self.year, self.day_of_year);
         let p = self.players.get_mut(&player_id).ok_or_else(|| "Unknown player".to_string())?;
         let pname = p.name.clone();
+        let (px, pz) = (p.x, p.z);
+        let wf_lodg = self.mysteries.wayfarer_mut_city(&pname, cur_abs, city).active_lodging_id();
+        if let Some(lid) = wf_lodg {
+            let b = &city.buildings[lid];
+            let near = b.contains_world(px, pz) || ((b.door_x - px).powi(2) + (b.door_z - pz).powi(2)).sqrt() <= 11.5;
+            if !near {
+                return Err(format!(
+                    "Walk to your Home Inn — {} on {} ({}) — to settle your lodging tab with the Innkeeper!",
+                    b.name, b.street_name, b.district
+                ));
+            }
+        }
         self.mysteries.pay_inn_tab(&pname, cur_abs, &mut p.coin)
     }
 
-    pub fn rest_at_inn_for_player(&mut self, player_id: u64) -> Result<String, String> {
+    /// Physical Home Inn requirement: player must be inside their Home Inn or Citizen's Writ Cottage to rest!
+    pub fn rest_at_inn_for_player(&mut self, player_id: u64, city: &City) -> Result<String, String> {
         let cur_abs = abs_day(self.year, self.day_of_year);
         let p = self.players.get_mut(&player_id).ok_or_else(|| "Unknown player".to_string())?;
-        let wf = self.mysteries.wayfarer_mut(&p.name, cur_abs);
+        let pname = p.name.clone();
+        let (px, pz) = (p.x, p.z);
+        let wf = self.mysteries.wayfarer_mut_city(&pname, cur_abs, city);
+        let mut place_name = "your rented bed".to_string();
+        if let Some(lid) = wf.active_lodging_id() {
+            let b = &city.buildings[lid];
+            place_name = format!("your rented bed at {}", b.name);
+            let near = b.contains_world(px, pz) || ((b.door_x - px).powi(2) + (b.door_z - pz).powi(2)).sqrt() <= 10.0;
+            if !near {
+                return Err(format!(
+                    "You must return to {} on {} to rest in your rented bed!",
+                    b.name, b.street_name
+                ));
+            }
+        }
         if wf.sleeping_rough {
-            return Err("Your Tavern lodging tab is overdue! Settle your tab before resting at the Inn.".into());
+            return Err("Your Tavern lodging tab is overdue! Settle your tab with the Innkeeper before resting.".into());
         }
         p.stamina = 100.0;
-        Ok("Rested warmly in your Tavern bed (Stamina restored to 100%).".into())
+        Ok(format!("Rested warmly in {place_name} (Stamina restored to 100%)."))
+    }
+
+    pub fn transfer_lodging_for_player(&mut self, player_id: u64, tavern_bid: usize, city: &City) -> Result<String, String> {
+        let cur_abs = abs_day(self.year, self.day_of_year);
+        let pname = self
+            .players
+            .get(&player_id)
+            .map(|p| p.name.clone())
+            .ok_or_else(|| "Unknown player".to_string())?;
+        self.mysteries.transfer_lodging(&pname, tavern_bid, cur_abs, city)
     }
 
     pub fn confront_suspect_for_player(
@@ -2725,6 +2840,9 @@ impl LiveWorld {
             o.push_kv("weekly_tab", Json::Int(wf.weekly_inn_tab() as i64));
             o.push_kv("days_until_tab", Json::Int(wf.inn_paid_until_abs_day.saturating_sub(cur_abs) as i64));
             o.push_kv("sleeping_rough", Json::Bool(wf.sleeping_rough));
+            o.push_kv("home_inn_id", wf.active_lodging_id().map(|id| Json::Int(id as i64)).unwrap_or(Json::Null));
+            o.push_kv("discovered_buildings", Json::arr(wf.discovered_buildings.iter().map(|&id| Json::Int(id as i64)).collect()));
+            o.push_kv("heard_buildings", Json::arr(wf.heard_buildings.iter().map(|&id| Json::Int(id as i64)).collect()));
             o.push_kv("color", Json::arr(vec![
                 Json::Int(p.color[0] as i64),
                 Json::Int(p.color[1] as i64),
@@ -2852,6 +2970,15 @@ impl DialoguePayload {
             co.push_kv("hush_bribe", Json::Int(*bribe as i64));
             co.push_kv("confessed", Json::Bool(*conf));
             co
+        }).collect()));
+        o.push_kv("lodging_tavern_id", self.lodging_tavern_id.map(|id| Json::Int(id as i64)).unwrap_or(Json::Null));
+        o.push_kv("lodging_tavern_name", self.lodging_tavern_name.as_ref().map(|s| Json::str(s)).unwrap_or(Json::Null));
+        o.push_kv("is_home_inn", Json::Bool(self.is_home_inn));
+        o.push_kv("direction_targets", Json::arr(self.direction_targets.iter().map(|(bid, lbl)| {
+            let mut dt = Json::obj();
+            dt.push_kv("building_id", Json::Int(*bid as i64));
+            dt.push_kv("label", Json::str(lbl));
+            dt
         }).collect()));
         o
     }

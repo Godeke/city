@@ -85,6 +85,32 @@ export class DialogueUI {
         </div>
       ` : ''}
 
+      ${d.lodging_tavern_id !== null && d.lodging_tavern_id !== undefined ? `
+        <div class="favor-box">
+          <div class="facts-title">Innkeeper's Lodging Desk — ${d.lodging_tavern_name}</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            ${d.is_home_inn ? `
+              <button class="btn-primary" id="dlg-pay-tab">Pay Weekly Inn Tab</button>
+              <button class="btn-secondary" id="dlg-rest-inn">Rest in Rented Room</button>
+            ` : `
+              <button class="btn-primary" id="dlg-transfer-inn">Move My Lodging Here</button>
+            `}
+          </div>
+        </div>
+      ` : ''}
+
+      ${d.direction_targets && d.direction_targets.length > 0 ? `
+        <div class="favor-box">
+          <div class="facts-title">Ask for Landmark Directions</div>
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            <select id="dlg-dir-select" style="flex:1;min-width:180px;background:#182130;color:var(--text);border:1px solid rgba(255,255,255,0.16);border-radius:6px;padding:5px 8px;font-size:12px;">
+              ${d.direction_targets.map((t) => `<option value="${t.building_id}">${t.label}</option>`).join('')}
+            </select>
+            <button class="btn-secondary" id="dlg-ask-dir">Ask Directions</button>
+          </div>
+        </div>
+      ` : ''}
+
       ${d.deliverable_favors && d.deliverable_favors.length > 0 ? `
         <div class="favor-box">
           <div class="facts-title">Active Favor — Ready to Deliver</div>
@@ -210,6 +236,21 @@ export class DialogueUI {
           this.hooks.onConfrontSuspect(Number(btn.dataset.confront), d.citizen_id, btn.dataset.action);
         }
       });
+    });
+    this.el.querySelector('#dlg-pay-tab')?.addEventListener('click', () => {
+      if (this.hooks.onPayInnTab) this.hooks.onPayInnTab();
+    });
+    this.el.querySelector('#dlg-rest-inn')?.addEventListener('click', () => {
+      if (this.hooks.onRestAtInn) this.hooks.onRestAtInn();
+    });
+    this.el.querySelector('#dlg-transfer-inn')?.addEventListener('click', () => {
+      if (this.hooks.onTransferLodging) this.hooks.onTransferLodging(d.lodging_tavern_id, d.citizen_id);
+    });
+    this.el.querySelector('#dlg-ask-dir')?.addEventListener('click', () => {
+      const sel = this.el.querySelector('#dlg-dir-select');
+      if (sel && this.hooks.onAskDirections) {
+        this.hooks.onAskDirections(d.citizen_id, Number(sel.value));
+      }
     });
     this.el.querySelectorAll('[data-buy]').forEach((btn) => {
       btn.addEventListener('click', () => {

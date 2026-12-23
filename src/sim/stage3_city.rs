@@ -419,6 +419,7 @@ pub struct Building {
     pub name: String,
     pub kind: BuildingKind,
     pub district: String,
+    pub street_name: String,
     pub era_built: u8,          // 1..4
     pub rebuilt_era: Option<u8>,
     pub history_note: String,
@@ -501,6 +502,17 @@ pub struct RoadSegment {
     pub era_built: u8,
     pub surface: RoadSurface,
     pub retired: bool,
+    pub street_name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Signpost {
+    pub id: usize,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub kind: String, // "fingerpost" | "street_post"
+    pub arms: Vec<(String, f32)>, // (text_label, world_yaw_radians)
 }
 
 #[derive(Clone, Debug)]
@@ -590,6 +602,7 @@ pub struct City {
     pub monuments: Vec<CityMonument>,
     pub trees: Vec<TreeProp>,
     pub fixtures: Vec<StreetFixture>,
+    pub signposts: Vec<Signpost>,
     pub era_summary: Vec<String>,
     pub nav: CityNavGrid,
 }
@@ -657,6 +670,7 @@ impl City {
             monuments: Vec::new(),
             trees: Vec::new(),
             fixtures: Vec::new(),
+            signposts: Vec::new(),
             era_summary: Vec::new(),
             nav: CityNavGrid {
                 dim: 1,
@@ -766,6 +780,7 @@ impl City {
                 era_built: 1,
                 surface: RoadSurface::DirtTrack,
                 retired: false,
+                street_name: "Old Hilltop Track".into(),
             });
         }
 
@@ -903,12 +918,33 @@ impl City {
             };
             let (props, workstations) = generate_interior_props(kind, w, d, rng);
 
+            // Derive the real street name from the nearest active road segment!
+            let mut best_st = "Outskirts Track".to_string();
+            let mut best_d = f32::MAX;
+            for r in &city.roads {
+                if r.retired {
+                    continue;
+                }
+                let vx = r.x2 - r.x1;
+                let vz = r.z2 - r.z1;
+                let l2 = (vx * vx + vz * vz).max(0.01);
+                let t = (((door_x - r.x1) * vx + (door_z - r.z1) * vz) / l2).clamp(0.0, 1.0);
+                let cx = r.x1 + vx * t;
+                let cz = r.z1 + vz * t;
+                let dist = ((door_x - cx).powi(2) + (door_z - cz).powi(2)).sqrt();
+                if dist < best_d {
+                    best_d = dist;
+                    best_st = r.street_name.clone();
+                }
+            }
+
             let id = city.buildings.len();
             city.buildings.push(Building {
                 id,
                 name,
                 kind,
                 district: district.to_string(),
+                street_name: best_st,
                 era_built: era,
                 rebuilt_era,
                 history_note,
@@ -956,6 +992,7 @@ impl City {
                             era_built: 1,
                             surface: RoadSurface::OldScar,
                             retired: true,
+                            street_name: "Old Hilltop Track".into(),
                         });
                     }
                     // Otherwise fully demolished & replaced by the Era 2 paved street network!
@@ -971,19 +1008,37 @@ impl City {
         // =====================================================================
         retire_superseded_tracks(&mut city, &mut retired_tracks_count);
 
-        // Grand Paved Cross Boulevards (dark dressed cobblestone with curbs!)
+        // Grand Paved Cross Boulevards split cleanly at Central Plaza with distinct historic avenue names!
         city.roads.push(RoadSegment {
-            x1: 0.0, z1: -185.0, x2: 0.0, z2: 185.0,
+            x1: 0.0, z1: -185.0, x2: 0.0, z2: 0.0,
             width: 8.0, paved: true, era_built: 2, surface: RoadSurface::Boulevard, retired: false,
+            street_name: "Northgate Avenue".into(),
         });
         city.roads.push(RoadSegment {
-            x1: -185.0, z1: 0.0, x2: 185.0, z2: 0.0,
+            x1: 0.0, z1: 0.0, x2: 0.0, z2: 185.0,
             width: 8.0, paved: true, era_built: 2, surface: RoadSurface::Boulevard, retired: false,
+            street_name: "Southbridge Avenue".into(),
+        });
+        city.roads.push(RoadSegment {
+            x1: -185.0, z1: 0.0, x2: 0.0, z2: 0.0,
+            width: 8.0, paved: true, era_built: 2, surface: RoadSurface::Boulevard, retired: false,
+            street_name: "Westforge Road".into(),
+        });
+        city.roads.push(RoadSegment {
+            x1: 0.0, z1: 0.0, x2: 185.0, z2: 0.0,
+            width: 8.0, paved: true, era_built: 2, surface: RoadSurface::Boulevard, retired: false,
+            street_name: "Eastmarket Road".into(),
         });
 
         // Era 2 Polygonal Inner Ring Road inside the medieval walls (r = 56m)
         let ring_pts = 8usize;
         let ring_r = 56.0f32;
+        let ring_names = [
+            "Market Ring", "Market Ring",
+            "Rivergate Walk", "Rivergate Walk",
+            "Foundry Ring", "Foundry Ring",
+            "Highgate Walk", "Highgate Walk",
+        ];
         for i in 0..ring_pts {
             let a0 = (i as f32 / ring_pts as f32) * std::f32::consts::TAU;
             let a1 = ((i + 1) as f32 / ring_pts as f32) * std::f32::consts::TAU;
@@ -997,6 +1052,7 @@ impl City {
                 era_built: 2,
                 surface: RoadSurface::WardLane,
                 retired: false,
+                street_name: ring_names[i % ring_names.len()].into(),
             });
         }
 
@@ -1009,12 +1065,12 @@ impl City {
 
         // Straight Era 3 ward connector lanes linking the grand avenues cleanly to the Inner Ring
         let ward_lanes = [
-            (-31.0, 0.0, -31.0, -45.0),
-            (31.0, 0.0, 31.0, -45.0),
-            (-31.0, 0.0, -31.0, 45.0),
-            (31.0, 0.0, 31.0, 45.0),
+            (-31.0, 0.0, -31.0, -45.0, "Alder Lane"),
+            (31.0, 0.0, 31.0, -45.0, "Copper Row"),
+            (-31.0, 0.0, -31.0, 45.0, "Lantern Street"),
+            (31.0, 0.0, 31.0, 45.0, "Hearthside Road"),
         ];
-        for (x1, z1, x2, z2) in ward_lanes {
+        for (x1, z1, x2, z2, sname) in ward_lanes {
             city.roads.push(RoadSegment {
                 x1, z1, x2, z2,
                 width: 4.2,
@@ -1022,6 +1078,7 @@ impl City {
                 era_built: 3,
                 surface: RoadSurface::WardLane,
                 retired: false,
+                street_name: sname.into(),
             });
         }
 
@@ -1035,6 +1092,15 @@ impl City {
             let z0 = a0.sin() * outer_r;
             let z1 = a1.sin() * outer_r;
             if z0 < 92.0 && z1 < 92.0 {
+                let mid_x = (a0.cos() + a1.cos()) * 0.5 * outer_r;
+                let mid_z = (z0 + z1) * 0.5;
+                let sname = if mid_z < -65.0 {
+                    "Northwall Boulevard"
+                } else if mid_x > 0.0 {
+                    "Eastmeadow Boulevard"
+                } else {
+                    "Westwood Boulevard"
+                };
                 city.roads.push(RoadSegment {
                     x1: a0.cos() * outer_r,
                     z1: z0,
@@ -1045,11 +1111,18 @@ impl City {
                     era_built: 4,
                     surface: RoadSurface::WardLane,
                     retired: false,
+                    street_name: sname.into(),
                 });
             }
         }
         // Era 4 radial farmstead dirt tracks extending beyond the Outer Boulevard
-        for ang_deg in [38.0f32, 142.0, 218.0, 322.0] {
+        let rad_tracks = [
+            (38.0f32, "Stonebridge Way"),
+            (142.0f32, "Tanner's Track"),
+            (218.0f32, "Mill Walk"),
+            (322.0f32, "Vesper Lane"),
+        ];
+        for (ang_deg, sname) in rad_tracks {
             let a = ang_deg.to_radians();
             let x1 = a.cos() * outer_r;
             let z1 = a.sin() * outer_r;
@@ -1063,6 +1136,7 @@ impl City {
                     era_built: 4,
                     surface: RoadSurface::DirtTrack,
                     retired: false,
+                    street_name: sname.into(),
                 });
             }
         }
@@ -1198,9 +1272,9 @@ impl City {
         }
 
         // Helper: generate ordered street-fronting candidate parcels along active roads!
-        // Every parcel's front doorway (+Z local) faces perpendicularly STRAIGHT onto its road!
+        // Every parcel's front doorway (+Z local) faces perpendicularly STRAIGHT onto its road, carrying its REAL street name!
         let collect_frontage_lots = |roads: &[RoadSegment], r_min: f32, r_max: f32, step_len: f32, setback_min: f32, setback_max: f32, rng: &mut Rng|
-            -> Vec<(f32, f32, f32, f32)> // (x, z, facing, setback_used)
+            -> Vec<(f32, f32, f32, f32, String)> // (x, z, facing, setback_used, street_name)
         {
             let mut lots = Vec::new();
             for r in roads {
@@ -1215,7 +1289,6 @@ impl City {
                 }
                 let ux = dx / len;
                 let uz = dz / len;
-                // Left normal (-uz, ux) and right normal (uz, -ux)
                 let count = ((len - 6.0) / step_len).floor().max(1.0) as usize;
                 for s in 0..=count {
                     let dist_along = 4.0 + (s as f32) * step_len;
@@ -1232,11 +1305,9 @@ impl City {
                         let nx = -uz * side;
                         let nz = ux * side;
                         let setback = rng.range_f32(setback_min, setback_max);
-                        // Facing toward the road centerline = (-nx, -nz); local +Z maps to (sin(f), cos(f))
                         let facing = (-nx).atan2(-nz);
-                        // Store road-curb point + outward normal encoded via facing; caller adds d*0.5!
                         let curb_off = r.width * 0.5 + setback;
-                        lots.push((px + nx * curb_off, pz + nz * curb_off, facing, setback));
+                        lots.push((px + nx * curb_off, pz + nz * curb_off, facing, setback, r.street_name.clone()));
                     }
                 }
             }
@@ -1247,7 +1318,7 @@ impl City {
         // Helper: place a building cleanly on a frontage lot (pushing back by depth * 0.5 along outward normal)
         let place_on_frontage = |city: &mut City,
                                  rng: &mut Rng,
-                                 lots: &[(f32, f32, f32, f32)],
+                                 lots: &[(f32, f32, f32, f32, String)],
                                  kind: BuildingKind,
                                  name: String,
                                  dist: &str,
@@ -1257,11 +1328,10 @@ impl City {
                                  fl: u8,
                                  min_gap: f32,
                                  note: String| -> bool {
-            for &(cx_curb, cz_curb, facing, _sb) in lots {
-                // Outward normal is opposite facing (-sin(facing), -cos(facing))
+            for (cx_curb, cz_curb, facing, _sb, _st) in lots {
                 let bx = cx_curb - facing.sin() * (d * 0.5);
                 let bz = cz_curb - facing.cos() * (d * 0.5);
-                if try_place(city, rng, kind, name.clone(), dist, era, bx, bz, w, d, fl, facing, min_gap, note.clone()) {
+                if try_place(city, rng, kind, name.clone(), dist, era, bx, bz, w, d, fl, *facing, min_gap, note.clone()) {
                     return true;
                 }
             }
@@ -1329,19 +1399,12 @@ impl City {
             }
         }
 
-        // 6. Hybrid Era Residential Growth:
-        //    - Era 2 early homes: generous front yards (setback 2.6..4.2m, wider spacing)
-        //    - Era 3 inner-wall infill: tight street-fronting rowhouses (setback 0.85..1.35m, 1.4m alleys!)
-        //    - Era 4 suburbs: neat street-fronting homes along outer avenues, outer boulevard & radial tracks!
-        let street_names = [
-            "Alder Lane", "Copper Row", "Mill Walk", "Lantern Street", "Stonebridge Way",
-            "Weaver's Row", "Tanner's Alley", "Hearthside Road", "Highgate Lane", "Vesper Court",
-        ];
+        // 6. Hybrid Era Residential Growth (houses inherit the REAL street they front, keeping organic medieval build numbers!):
         let mut house_num = 1usize;
 
         // 6a. Era 2 Founding Townhouses (generous early yards)
         let era2_yard_lots = collect_frontage_lots(&city.roads, 24.0, 52.0, 11.0, 2.6, 4.2, &mut rng);
-        for &(cx_curb, cz_curb, facing, _) in &era2_yard_lots {
+        for (cx_curb, cz_curb, facing, _, st_name) in &era2_yard_lots {
             if house_num > 18 {
                 break;
             }
@@ -1350,10 +1413,9 @@ impl City {
             let bx = cx_curb - facing.sin() * (d * 0.5);
             let bz = cz_curb - facing.cos() * (d * 0.5);
             let dist = if bx > 0.0 && bz > 0.0 { "Market Ward" } else if bx < 0.0 { "Artisan Quarter" } else { "Old Core" };
-            let st = rng.choose(&street_names).unwrap();
             if try_place(
-                &mut city, &mut rng, BuildingKind::House, format!("{house_num} {st}"), dist, 2,
-                bx, bz, w, d, 2, facing, 2.8, format!("Early Era 2 stone townhouse set back with a front yard in {dist}."),
+                &mut city, &mut rng, BuildingKind::House, format!("{house_num} {st_name}"), dist, 2,
+                bx, bz, w, d, 2, *facing, 2.8, format!("Early Era 2 stone townhouse set back with a front yard on {st_name}."),
             ) {
                 house_num += 1;
             }
@@ -1361,7 +1423,7 @@ impl City {
 
         // 6b. Era 3 Dense Inner-Wall Street-Fronting Rowhouses (hugging the curb!)
         let era3_row_lots = collect_frontage_lots(&city.roads, 22.0, 75.0, 7.6, 0.85, 1.35, &mut rng);
-        for &(cx_curb, cz_curb, facing, _) in &era3_row_lots {
+        for (cx_curb, cz_curb, facing, _, st_name) in &era3_row_lots {
             if city.buildings.len() >= 84 {
                 break;
             }
@@ -1371,10 +1433,9 @@ impl City {
             let bx = cx_curb - facing.sin() * (d * 0.5);
             let bz = cz_curb - facing.cos() * (d * 0.5);
             let dist = if bx > 0.0 && bz > 0.0 { "Market Ward" } else if bx < 0.0 { "Artisan Quarter" } else { "Old Core" };
-            let st = rng.choose(&street_names).unwrap();
             if try_place(
-                &mut city, &mut rng, BuildingKind::House, format!("{house_num} {st}"), dist, 3,
-                bx, bz, w, d, fl, facing, 1.4, format!("Era 3 street-fronting rowhouse built during the walled infill of {dist}."),
+                &mut city, &mut rng, BuildingKind::House, format!("{house_num} {st_name}"), dist, 3,
+                bx, bz, w, d, fl, *facing, 1.4, format!("Era 3 street-fronting rowhouse on {st_name} in {dist}."),
             ) {
                 house_num += 1;
             }
@@ -1382,7 +1443,7 @@ impl City {
 
         // 6c. Era 4 Suburban Homes fronting the Outer Boulevard, Cross Avenues & Radial Tracks!
         let era4_suburb_lots = collect_frontage_lots(&city.roads, 89.0, 150.0, 9.2, 1.3, 2.8, &mut rng);
-        for &(cx_curb, cz_curb, facing, _) in &era4_suburb_lots {
+        for (cx_curb, cz_curb, facing, _, st_name) in &era4_suburb_lots {
             if city.buildings.len() >= 145 {
                 break;
             }
@@ -1392,10 +1453,9 @@ impl City {
             let bx = cx_curb - facing.sin() * (d * 0.5);
             let bz = cz_curb - facing.cos() * (d * 0.5);
             let dist = if bz > 75.0 { "River Ward" } else { "Outer Suburb" };
-            let st = rng.choose(&street_names).unwrap();
             if try_place(
-                &mut city, &mut rng, BuildingKind::House, format!("{house_num} {st}"), dist, 4,
-                bx, bz, w, d, fl, facing, 2.0, "Built during the modern Era 4 expansion along the outer streets.".into(),
+                &mut city, &mut rng, BuildingKind::House, format!("{house_num} {st_name}"), dist, 4,
+                bx, bz, w, d, fl, *facing, 2.0, format!("Era 4 suburban home fronting {st_name}."),
             ) {
                 house_num += 1;
             }
@@ -1525,6 +1585,83 @@ impl City {
             });
         }
 
+        // 8c. Carved Wooden Directional Fingerposts (Central Plaza & 4 Gates) + Corner Street-Name Posts!
+        let aim = |px: f32, pz: f32, tx: f32, tz: f32| -> f32 { (-(tz - pz)).atan2(tx - px) };
+        let signpost_specs: Vec<(f32, f32, &str, Vec<(&str, f32)>)> = vec![
+            // North Gate Fingerpost (right beside player spawn so Wayfarer sees their Inn & city wards immediately!)
+            (
+                5.4, -89.0, "fingerpost",
+                vec![
+                    ("Wayfarer's Rest Inn", aim(5.4, -89.0, -14.0, -98.0)),
+                    ("Central Plaza & Keep", aim(5.4, -89.0, 0.0, 0.0)),
+                    ("Northgate Watch", aim(5.4, -89.0, 14.0, -68.0)),
+                ],
+            ),
+            // Central Plaza North-East Fingerpost
+            (
+                10.8, -10.8, "fingerpost",
+                vec![
+                    ("North Gate & Inn", aim(10.8, -10.8, 0.0, -94.0)),
+                    ("Grand Archive", aim(10.8, -10.8, 15.5, -22.0)),
+                    ("Citadel & Guild Hall", aim(10.8, -10.8, -15.5, -22.0)),
+                    ("Eastmarket Road", aim(10.8, -10.8, 90.0, 0.0)),
+                ],
+            ),
+            // Central Plaza South-West Fingerpost
+            (
+                -10.8, 10.8, "fingerpost",
+                vec![
+                    ("South Bridge & River", aim(-10.8, 10.8, 0.0, 108.0)),
+                    ("Market Hall & Bakery", aim(-10.8, 10.8, 16.0, 22.0)),
+                    ("Artisan Quarter & Smithy", aim(-10.8, 10.8, -43.0, -13.0)),
+                    ("Tavern Courtyard", aim(-10.8, 10.8, -15.5, 22.0)),
+                ],
+            ),
+            // South Gate / Bridge Approach Fingerpost
+            (
+                5.4, 88.0, "fingerpost",
+                vec![
+                    ("Central Plaza", aim(5.4, 88.0, 0.0, 0.0)),
+                    ("South Bridge & Farms", aim(5.4, 88.0, 0.0, 130.0)),
+                    ("Rivergate Stores", aim(5.4, 88.0, 14.5, 68.0)),
+                ],
+            ),
+            // East Gate & West Gate Fingerposts
+            (
+                88.0, -5.4, "fingerpost",
+                vec![
+                    ("Central Plaza", aim(88.0, -5.4, 0.0, 0.0)),
+                    ("Eastmeadow Suburb", aim(88.0, -5.4, 130.0, 0.0)),
+                ],
+            ),
+            (
+                -88.0, 5.4, "fingerpost",
+                vec![
+                    ("Central Plaza", aim(-88.0, 5.4, 0.0, 0.0)),
+                    ("Westwood Suburb", aim(-88.0, 5.4, -130.0, 0.0)),
+                ],
+            ),
+            // Carved Street-Name Corner Posts at the 4 inner ward crossroads & inner ring junctions
+            (-27.2, -5.2, "street_post", vec![("Westforge Road", 0.0), ("Alder Lane", std::f32::consts::FRAC_PI_2)]),
+            (27.2, -5.2, "street_post", vec![("Eastmarket Road", 0.0), ("Copper Row", std::f32::consts::FRAC_PI_2)]),
+            (-27.2, 5.2, "street_post", vec![("Westforge Road", 0.0), ("Lantern Street", -std::f32::consts::FRAC_PI_2)]),
+            (27.2, 5.2, "street_post", vec![("Eastmarket Road", 0.0), ("Hearthside Road", -std::f32::consts::FRAC_PI_2)]),
+            (5.2, -52.5, "street_post", vec![("Northgate Ave", std::f32::consts::FRAC_PI_2), ("Highgate Walk", 0.0)]),
+            (-5.2, 52.5, "street_post", vec![("Southbridge Ave", -std::f32::consts::FRAC_PI_2), ("Rivergate Walk", 0.0)]),
+        ];
+        for (sx, sz, skind, arms) in signpost_specs {
+            let sy = city.terrain_height(sx, sz);
+            let id = city.signposts.len();
+            city.signposts.push(Signpost {
+                id,
+                x: sx,
+                y: sy,
+                z: sz,
+                kind: skind.to_string(),
+                arms: arms.into_iter().map(|(lbl, yw)| (lbl.to_string(), yw)).collect(),
+            });
+        }
+
         // 9. Compile Era Summary (documenting real road retirements & urban renewal!) & build 2D A* street nav grid
         city.era_summary = vec![
             format!("Era 1 (Founding, Y{}): Stone keep, central shrine, and crooked hilltop dirt tracks laid by {} with wide early yards.", settle.founded_year, culture.name),
@@ -1561,6 +1698,7 @@ impl City {
             o.push_kv("name", Json::str(&b.name));
             o.push_kv("kind", Json::str(b.kind.as_str()));
             o.push_kv("district", Json::str(&b.district));
+            o.push_kv("street", Json::str(&b.street_name));
             o.push_kv("era_built", Json::Int(b.era_built as i64));
             o.push_kv("rebuilt_era", match b.rebuilt_era {
                 Some(e) => Json::Int(e as i64),
@@ -1605,9 +1743,27 @@ impl City {
             o.push_kv("era", Json::Int(r.era_built as i64));
             o.push_kv("surface", Json::str(r.surface.as_str()));
             o.push_kv("retired", Json::Bool(r.retired));
+            o.push_kv("street", Json::str(&r.street_name));
             o
         }).collect();
         root.push_kv("roads", Json::arr(roads_j));
+
+        let sp_j = self.signposts.iter().map(|sp| {
+            let mut o = Json::obj();
+            o.push_kv("id", Json::Int(sp.id as i64));
+            o.push_kv("x", f32_round(sp.x, 10.0));
+            o.push_kv("y", f32_round(sp.y, 100.0));
+            o.push_kv("z", f32_round(sp.z, 10.0));
+            o.push_kv("kind", Json::str(&sp.kind));
+            o.push_kv("arms", Json::arr(sp.arms.iter().map(|(lbl, yw)| {
+                let mut ao = Json::obj();
+                ao.push_kv("label", Json::str(lbl));
+                ao.push_kv("yaw", f32_round(*yw, 1000.0));
+                ao
+            }).collect()));
+            o
+        }).collect();
+        root.push_kv("signposts", Json::arr(sp_j));
 
         let sq_j = self.squares.iter().map(|sq| {
             let mut o = Json::obj();

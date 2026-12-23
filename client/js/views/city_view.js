@@ -2,7 +2,7 @@ import * as THREE from '/vendor/three.module.min.js';
 import { buildPropMesh } from '/js/views/interior_props.js';
 import { getCityTextures, scaleBoxUVs, scalePlaneUVs } from '/js/views/textures.js';
 import { createCharacterMesh } from '/js/views/character_mesh.js';
-import { buildBuildingSignage } from '/js/views/signage.js';
+import { buildBuildingSignage, buildSignpostMesh, buildHomeInnLantern } from '/js/views/signage.js';
 
 function rgb(arr) {
   return new THREE.Color(arr[0] / 255, arr[1] / 255, arr[2] / 255);
@@ -77,6 +77,9 @@ export class CityView {
     this.buildBuildings();
     this.buildMonumentsAndTrees();
     this.buildStreetFixtures();
+    this.buildSignposts();
+    this.homeInnId = null;
+    this.homeLanternMesh = null;
     this.buildLocalPlayerAvatar();
     this.bindInputs();
 
@@ -1104,6 +1107,32 @@ export class CityView {
     return g;
   }
 
+  buildSignposts() {
+    for (const sp of this.city.signposts || []) {
+      const mesh = buildSignpostMesh(sp);
+      this.scene.add(mesh);
+      this.addCircleCollider(sp.x, sp.z, 0.34);
+    }
+  }
+
+  mountHomeInnLantern(buildingId) {
+    if (this.homeInnId === buildingId) return;
+    this.homeInnId = buildingId;
+    if (this.homeLanternMesh && this.homeLanternMesh.parent) {
+      this.homeLanternMesh.parent.remove(this.homeLanternMesh);
+    }
+    if (buildingId === null || buildingId === undefined) return;
+    const b = this.buildingById.get(buildingId);
+    if (!b || !b._group) return;
+    if (!this.homeLanternMesh) {
+      this.homeLanternMesh = buildHomeInnLantern();
+    }
+    // Mount warmly on the left side of the front doorway (opposite the right-side trade bracket!)
+    const lx = -Math.min(b.w * 0.5 - 0.45, 1.45);
+    this.homeLanternMesh.position.set(lx, 2.55, b.d * 0.5);
+    b._group.add(this.homeLanternMesh);
+  }
+
   buildLocalPlayerAvatar() {
     this._localAvatarKey = null;
     this.playerMesh = createCharacterMesh({
@@ -1164,6 +1193,9 @@ export class CityView {
     const seenPlayers = new Set();
     for (const p of msg.players || []) {
       if (p.id === localClientId) {
+        if (p.home_inn_id !== undefined && p.home_inn_id !== null) {
+          this.mountHomeInnLantern(p.home_inn_id);
+        }
         const key = `${p.id}:${(p.color || []).join(',')}`;
         if (this._localAvatarKey !== key && p.color) {
           this._localAvatarKey = key;
@@ -1377,9 +1409,13 @@ export class CityView {
       }
     }
 
-    // 4. Inside Civic Archive
-    if (!best && this.currentBuilding && this.currentBuilding.kind === 'Civic Archive') {
-      best = { kind: 'archive', data: this.currentBuilding, dist: 0 };
+    // 4. Inside Civic Archive OR inside your physical Home Inn / Cottage (usable bed!)
+    if (!best && this.currentBuilding) {
+      if (this.currentBuilding.kind === 'Civic Archive') {
+        best = { kind: 'archive', data: this.currentBuilding, dist: 0 };
+      } else if (this.homeInnId !== null && this.currentBuilding.id === this.homeInnId) {
+        best = { kind: 'home_bed', data: this.currentBuilding, dist: 0 };
+      }
     }
     this.nearestInteract = best;
     return best;
@@ -1388,7 +1424,7 @@ export class CityView {
   triggerNearestInteract() {
     const target = this.findNearestInteract();
     if (!target) {
-      if (this.hooks.onToast) this.hooks.onToast('Walk up to a building door, citizen, or monument and press [E].');
+      if (this.hooks.onToast) this.hooks.onToast('Walk up to a building door, citizen, clue, or monument and press [E].');
       return;
     }
     if (target.kind === 'door') {
@@ -1401,6 +1437,8 @@ export class CityView {
       this.hooks.onInspectMonument(target.data);
     } else if (target.kind === 'archive' && this.hooks.onToggleArchive) {
       this.hooks.onToggleArchive('books');
+    } else if (target.kind === 'home_bed' && this.hooks.onRestAtBed) {
+      this.hooks.onRestAtBed();
     }
   }
 

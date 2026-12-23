@@ -730,8 +730,9 @@ fn handle_ws_command(client_id: u64, json: &Json, sender: &WsSender, state: &App
         "pay_inn_tab" => {
             let res = {
                 let mut w = state.world.write().unwrap();
-                if let Some(ref mut lv) = w.live {
-                    lv.pay_inn_tab_for_player(client_id)
+                let World { city, live, .. } = &mut *w;
+                if let (Some(c), Some(lv)) = (city.as_ref(), live.as_mut()) {
+                    lv.pay_inn_tab_for_player(client_id, c)
                 } else {
                     Err("City not live".into())
                 }
@@ -741,13 +742,46 @@ fn handle_ws_command(client_id: u64, json: &Json, sender: &WsSender, state: &App
         "rest_at_inn" => {
             let res = {
                 let mut w = state.world.write().unwrap();
-                if let Some(ref mut lv) = w.live {
-                    lv.rest_at_inn_for_player(client_id)
+                let World { city, live, .. } = &mut *w;
+                if let (Some(c), Some(lv)) = (city.as_ref(), live.as_mut()) {
+                    lv.rest_at_inn_for_player(client_id, c)
                 } else {
                     Err("City not live".into())
                 }
             };
             send_action_result(sender, res);
+        }
+        "transfer_lodging" => {
+            let bid = json.get("building_id").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let res = {
+                let mut w = state.world.write().unwrap();
+                let World { city, live, .. } = &mut *w;
+                if let (Some(c), Some(lv)) = (city.as_ref(), live.as_mut()) {
+                    lv.transfer_lodging_for_player(client_id, bid, c)
+                } else {
+                    Err("City not live".into())
+                }
+            };
+            send_action_result(sender, res);
+        }
+        "ask_directions" => {
+            let cid = json.get("citizen_id").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let tbid = json.get("target_building_id").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let reply = {
+                let mut w = state.world.write().unwrap();
+                let World { city, society, live, .. } = &mut *w;
+                if let (Some(c), Some(s), Some(l)) = (city.as_ref(), society.as_ref(), live.as_mut()) {
+                    l.ask_directions_for_player(client_id, cid, tbid, c, s)
+                } else {
+                    None
+                }
+            };
+            if let Some(dlg) = reply {
+                let mut o = Json::obj();
+                o.push_kv("type", Json::str("dialogue"));
+                o.push_kv("payload", dlg.to_json());
+                let _ = sender.send_text(&o.encode());
+            }
         }
         "confront_suspect" => {
             let case_id = json.get("case_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
