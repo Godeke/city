@@ -1865,10 +1865,11 @@ export class CityView {
       }
     }
 
-    // 1b. Check nearby visible 3D physical evidence clues inside open buildings (3D floor-aware distance!)
+    // 1b. Check nearby visible 3D physical evidence clues inside open buildings (strict floor-level Y check!)
     for (const ce of this.clueMeshes.values()) {
       if (!ce.group.visible) continue;
-      const d = Math.hypot(ce.meta.x - this.playerPos.x, ce.meta.y - this.playerPos.y, ce.meta.z - this.playerPos.z);
+      if (Math.abs(ce.meta.y - this.playerPos.y) > 1.9) continue;
+      const d = Math.hypot(ce.meta.x - this.playerPos.x, ce.meta.z - this.playerPos.z);
       if (d < 3.4 && d < bestD) {
         bestD = d;
         best = { kind: 'clue', data: ce.meta, dist: d };

@@ -56,6 +56,7 @@ function wsSend(obj) {
 }
 
 const archiveUI = new ArchiveUI(document.getElementById('archive-modal'), {
+  onToast: showToast,
   getPlayerName: () => playerNameInput.value.trim() || 'Wayfarer',
   getPlayerPos: () => (app.activeView && app.activeView.playerPos
     ? { x: app.activeView.playerPos.x, z: app.activeView.playerPos.z, yaw: app.activeView.playerYaw || 0 }
@@ -314,7 +315,7 @@ async function openCityView(prefetchedCity = null, prefetchedSociety = null) {
         } else if (ctx.nearest.kind === 'monument') {
           interactPrompt.textContent = `[E] Read Monument: ${ctx.nearest.data.name}`;
         } else if (ctx.nearest.kind === 'archive') {
-          interactPrompt.textContent = `[E] Read Books in ${ctx.nearest.data.name}`;
+          interactPrompt.textContent = `[E] Consult Civic Census Roll & Books — ${ctx.nearest.data.name}`;
         } else if (ctx.nearest.kind === 'home_bed') {
           const b = ctx.nearest.data;
           interactPrompt.textContent = b.bed && b.bed[2] > 0
@@ -511,11 +512,12 @@ function renderCityHud() {
     });
   });
 
-  // Right panel: Nearby citizens (sorted by distance!) + Live City Feed & Chat
+  // Right panel: Nearby citizens (prioritize people INSIDE the same building as you, then sort by distance!)
   let nearbyHtml = '<div class="meta">Connecting to live society...</div>';
   if (lv && lv.npcs && app.activeView && app.activeView.playerPos) {
     const px = app.activeView.playerPos.x;
     const pz = app.activeView.playerPos.z;
+    const myBldg = app.insideBuildingId;
     const sorted = lv.npcs
       .map((row) => ({
         id: row[0],
@@ -523,17 +525,18 @@ function renderCityHud() {
         name: row[8],
         prof: row[9],
         act: row[10],
+        sameBldg: myBldg !== null && row[11] === myBldg,
       }))
-      .sort((a, b) => a.dist - b.dist)
-      .slice(0, 7);
+      .sort((a, b) => (b.sameBldg - a.sameBldg) || (a.dist - b.dist))
+      .slice(0, 10);
 
     nearbyHtml = sorted
       .map(
         (n) => `
-        <div class="card clickable" data-talk="${n.id}">
+        <div class="card clickable" data-talk="${n.id}" style="${n.sameBldg ? 'border-color:rgba(212,168,83,0.45);' : ''}">
           <div class="card-header">
             <span class="card-title">${n.name}</span>
-            <span class="meta">${Math.round(n.dist)}m</span>
+            <span class="meta">${n.sameBldg ? '<strong style="color:var(--gold-bright);">Indoors</strong> • ' : ''}${Math.round(n.dist)}m</span>
           </div>
           <div class="meta">${n.prof} • ${n.act}</div>
         </div>

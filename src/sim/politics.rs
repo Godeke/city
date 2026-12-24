@@ -336,6 +336,7 @@ pub struct KnownCitizenIntel {
     pub observed_rank: String,
     pub observed_guild: Option<String>,
     pub observed_house: Option<String>,
+    pub observed_cloak: Option<String>, // Field-observed only when met in person (NOT in Archive tax rolls!)
     pub observed_goal_title: Option<String>,
     pub observed_goal_progress: Option<u8>,
     pub last_delta_note: Option<String>,
@@ -1873,7 +1874,8 @@ impl CityPolitics {
             nb.civic_observed_day = cur_abs;
         }
 
-        // Update or insert citizen entry with stale-delta comparison!
+        // Update or insert citizen entry with stale-delta comparison & field-observed Cloak Color!
+        let cloak_word = crate::sim::mysteries::cloak_color_word(society.citizens[cid].cloak_color).to_string();
         let mut newly_added_cit = false;
         let entry = nb.citizens.entry(cid).or_insert_with(|| {
             newly_added_cit = true;
@@ -1884,12 +1886,17 @@ impl CityPolitics {
                 observed_rank: rank_str.clone(),
                 observed_guild: guild_name.clone(),
                 observed_house: house_name.clone(),
+                observed_cloak: Some(cloak_word.clone()),
                 observed_goal_title: None,
                 observed_goal_progress: None,
                 last_delta_note: None,
                 player_note: String::new(),
             }
         });
+        // Meeting in person always observes their cloak color!
+        if entry.observed_cloak.is_none() {
+            entry.observed_cloak = Some(cloak_word);
+        }
 
         let mut delta_parts = Vec::new();
         if !newly_added_cit {
@@ -1938,6 +1945,7 @@ impl CityPolitics {
                 observed_rank: erank,
                 observed_guild: eguild,
                 observed_house: ehouse,
+                observed_cloak: None,
                 observed_goal_title: None,
                 observed_goal_progress: None,
                 last_delta_note: None,
@@ -2206,12 +2214,93 @@ impl CityPolitics {
             observed_rank: obs_rank,
             observed_guild: obs_guild,
             observed_house: obs_house,
+            observed_cloak: None,
             observed_goal_title: None,
             observed_goal_progress: None,
             last_delta_note: None,
             player_note: String::new(),
         });
         entry.player_note = trimmed;
+    }
+
+    /// Pin a citizen's public civic record into the Wayfarer's Social Notebook (from Grand Archive Census Roll,
+    /// Shop Charter, or Evidence Stash) — keeps observed_cloak None until met visually in the field!
+    pub fn pin_citizen_record(
+        &mut self,
+        player_name: &str,
+        cid: usize,
+        cur_abs: u32,
+        source_note: &str,
+        society: &Society,
+    ) -> bool {
+        if cid >= society.citizens.len() {
+            return false;
+        }
+        let obs_rank: String = self.citizen_ranks.get(&cid).copied().unwrap_or(GuildRank::Apprentice).as_str().into();
+        let obs_guild = self.citizen_guild.get(&cid).map(|&fid| self.factions[fid].name.clone());
+        let obs_house = self.citizen_house.get(&cid).map(|&fid| self.factions[fid].name.clone());
+        let nb = self.notebook_mut(player_name);
+        if let Some(existing) = nb.citizens.get_mut(&cid) {
+            if existing.player_note.is_empty() && !source_note.is_empty() {
+                existing.player_note = source_note.to_string();
+            }
+            return false;
+        }
+        nb.citizens.insert(
+            cid,
+            KnownCitizenIntel {
+                citizen_id: cid,
+                first_met_day: cur_abs,
+                last_observed_day: cur_abs,
+                observed_rank: obs_rank,
+                observed_guild: obs_guild,
+                observed_house: obs_house,
+                observed_cloak: None, // Tax rolls do NOT record cloak color!
+                observed_goal_title: None,
+                observed_goal_progress: None,
+                last_delta_note: None,
+                player_note: source_note.to_string(),
+            },
+        );
+        true
+    }
+
+    /// Full searchable Civic Census Roll (consulted physically inside the Grand Archive of Riken!).
+    /// Intentionally omits visual cloak color so players cross-check public civic records with field observation.
+    pub fn archive_census_json(&self, player_name: &str, city: &City, society: &Society, year: u32) -> Json {
+        let nb_opt = self.notebooks.get(player_name);
+        let rows: Vec<Json> = society
+            .living_ids
+            .iter()
+            .copied()
+            .map(|cid| {
+                let c = &society.citizens[cid];
+                let hb = &city.buildings[c.home_id];
+                let mut o = Json::obj();
+                o.push_kv("id", Json::Int(cid as i64));
+                o.push_kv("name", Json::str(c.full_name()));
+                o.push_kv("surname", Json::str(&c.surname));
+                o.push_kv("age", Json::Int(c.age(year) as i64));
+                o.push_kv("profession", Json::str(c.profession.as_str()));
+                o.push_kv("education", Json::str(c.education.as_str()));
+                o.push_kv("rank", Json::str(self.citizen_rank(cid).as_str()));
+                o.push_kv("guild", self.citizen_guild_name(cid).map(|s| Json::str(s)).unwrap_or(Json::Null));
+                o.push_kv("house", self.citizen_house_name(cid).map(|s| Json::str(s)).unwrap_or(Json::Null));
+                o.push_kv(
+                    "workplace",
+                    c.workplace_id.map(|w| Json::str(&city.buildings[w].name)).unwrap_or(Json::Null),
+                );
+                o.push_kv("home_id", Json::Int(c.home_id as i64));
+                o.push_kv("home_name", Json::str(&hb.name));
+                o.push_kv("home_district", Json::str(&hb.district));
+                o.push_kv("pinned", Json::Bool(nb_opt.map(|n| n.citizens.contains_key(&cid)).unwrap_or(false)));
+                o
+            })
+            .collect();
+        let mut root = Json::obj();
+        root.push_kv("total_living", Json::Int(rows.len() as i64));
+        root.push_kv("citizens", Json::arr(rows));
+        root
     }
 
     pub fn lobby_edict(&mut self, player_name: &str, edict: EdictKind, support: bool) -> String {
@@ -2339,10 +2428,21 @@ impl CityPolitics {
                 let mut o = Json::obj();
                 o.push_kv("id", Json::Int(ki.citizen_id as i64));
                 o.push_kv("name", Json::str(c.full_name()));
+                o.push_kv("age", Json::Int(c.age(year) as i64));
                 o.push_kv("profession", Json::str(c.profession.as_str()));
+                o.push_kv("education", Json::str(c.education.as_str()));
                 o.push_kv("rank", Json::str(&ki.observed_rank));
                 o.push_kv("guild", ki.observed_guild.as_ref().map(|s| Json::str(s)).unwrap_or(Json::Null));
                 o.push_kv("house", ki.observed_house.as_ref().map(|s| Json::str(s)).unwrap_or(Json::Null));
+                o.push_kv("observed_cloak", ki.observed_cloak.as_ref().map(|s| Json::str(s)).unwrap_or(Json::Null));
+                o.push_kv(
+                    "workplace",
+                    c.workplace_id.map(|w| Json::str(&city.buildings[w].name)).unwrap_or(Json::Null),
+                );
+                let hb = &city.buildings[c.home_id];
+                o.push_kv("home_id", Json::Int(c.home_id as i64));
+                o.push_kv("home_name", Json::str(&hb.name));
+                o.push_kv("home_district", Json::str(&hb.district));
                 o.push_kv("observed_goal", ki.observed_goal_title.as_ref().map(|s| Json::str(s)).unwrap_or(Json::Null));
                 o.push_kv("observed_goal_progress", ki.observed_goal_progress.map(|p| Json::Int(p as i64)).unwrap_or(Json::Null));
                 o.push_kv("last_observed_day", Json::Int((ki.last_observed_day % 120) as i64));
@@ -2566,6 +2666,23 @@ impl CityPolitics {
             updates.push(format!("Logged {bname} in Buildings & Shops notebook"));
         }
 
+        // When deep charter & succession rolls are unlocked, auto-pin Proprietor, Heir Apparent & Runner-Up into Notebook!
+        if unlock_deep {
+            let mut to_pin: Vec<(usize, String)> = Vec::new();
+            if let Some(&pid) = self.shop_owners.get(&bid) {
+                to_pin.push((pid, format!("Proprietor of {bname}")));
+            }
+            if let Some(ev) = self.evaluate_succession(bid, city, society) {
+                to_pin.push((ev.heir_id, format!("Heir Apparent of {bname}")));
+                if let Some(rid) = ev.runner_up_id {
+                    to_pin.push((rid, format!("Succession Runner-Up at {bname}")));
+                }
+            }
+            for (cid, note) in to_pin {
+                self.pin_citizen_record(player_name, cid, cur_abs, &note, society);
+            }
+        }
+
         // Stepping inside the Grand Archive unlocks deep lineage rolls for all previously visited buildings!
         if b.kind == BuildingKind::Archive {
             let visited_ids: Vec<usize> = self
@@ -2716,7 +2833,7 @@ impl CityPolitics {
     // ========================================================================
 
     pub fn write_binary(&self, w: &mut BinWriter) {
-        w.write_u32(0x504F_4C32); // Magic "POL2"
+        w.write_u32(0x504F_4C33); // Magic "POL3"
         w.write_i32(self.civic_treasury);
         w.write_u8(self.pending_edict as u8);
         w.write_u32(self.last_council_abs_day);
@@ -2819,6 +2936,7 @@ impl CityPolitics {
                 w.write_str(&ki.observed_rank);
                 w.write_str(ki.observed_guild.as_deref().unwrap_or(""));
                 w.write_str(ki.observed_house.as_deref().unwrap_or(""));
+                w.write_str(ki.observed_cloak.as_deref().unwrap_or(""));
                 w.write_str(ki.observed_goal_title.as_deref().unwrap_or(""));
                 w.write_i32(ki.observed_goal_progress.map(|v| v as i32).unwrap_or(-1));
                 w.write_str(ki.last_delta_note.as_deref().unwrap_or(""));
@@ -2889,10 +3007,11 @@ impl CityPolitics {
             Ok(m) => m,
             Err(_) => return Ok(()), // Backward-compatible with pre-POL1 snapshots!
         };
-        if magic != 0x504F_4C31 && magic != 0x504F_4C32 {
+        if magic != 0x504F_4C31 && magic != 0x504F_4C32 && magic != 0x504F_4C33 {
             return Ok(());
         }
-        let is_v2 = magic == 0x504F_4C32;
+        let is_v2 = magic == 0x504F_4C32 || magic == 0x504F_4C33;
+        let is_v3 = magic == 0x504F_4C33;
         self.civic_treasury = r.read_i32()?;
         self.pending_edict = EdictKind::from_u8(r.read_u8()?);
         self.last_council_abs_day = r.read_u32()?;
@@ -3026,6 +3145,7 @@ impl CityPolitics {
                 let rk = r.read_str()?;
                 let g = r.read_str()?;
                 let h = r.read_str()?;
+                let cl = if is_v3 { r.read_str()? } else { String::new() };
                 let gt = r.read_str()?;
                 let gp = r.read_i32()?;
                 let dn = r.read_str()?;
@@ -3037,6 +3157,7 @@ impl CityPolitics {
                     observed_rank: rk,
                     observed_guild: if g.is_empty() { None } else { Some(g) },
                     observed_house: if h.is_empty() { None } else { Some(h) },
+                    observed_cloak: if cl.is_empty() { None } else { Some(cl) },
                     observed_goal_title: if gt.is_empty() { None } else { Some(gt) },
                     observed_goal_progress: if gp >= 0 { Some(gp as u8) } else { None },
                     last_delta_note: if dn.is_empty() { None } else { Some(dn) },

@@ -280,7 +280,7 @@ pub struct MysteryEngine {
     pub wayfarers: HashMap<String, WayfarerStatus>,
 }
 
-fn cloak_color_word(rgb: [u8; 3]) -> &'static str {
+pub fn cloak_color_word(rgb: [u8; 3]) -> &'static str {
     let [r, g, b] = rgb;
     if r > 155 && g < 110 && b < 110 {
         "crimson or rust-red"
@@ -778,7 +778,15 @@ impl MysteryEngine {
         Some(case_id)
     }
 
-    pub fn inspect_clue(&mut self, player_name: &str, clue_id: u32) -> Result<(u32, String, String), String> {
+fn wayfarer_label(player_name: &str) -> String {
+    if player_name.eq_ignore_ascii_case("wayfarer") {
+        "The Wayfarer".to_string()
+    } else {
+        format!("Wayfarer {player_name}")
+    }
+}
+
+    pub fn inspect_clue(&mut self, player_name: &str, clue_id: u32) -> Result<(u32, String, String, Option<usize>), String> {
         for case in &mut self.cases {
             if case.status != CaseStatus::Open {
                 continue;
@@ -791,13 +799,14 @@ impl MysteryEngine {
                 if !case.contributors.iter().any(|p| p == player_name) {
                     case.contributors.push(player_name.to_string());
                 }
-                return Ok((case.id, clue.title.clone(), clue.deduction_text.clone()));
+                let named_culprit = if clue.is_hidden_stash { Some(case.culprit_id) } else { None };
+                return Ok((case.id, clue.title.clone(), clue.deduction_text.clone(), named_culprit));
             }
         }
         Err("That piece of evidence is no longer relevant.".into())
     }
 
-    /// Generate a grounded witness sighting, suspect alibi, or neighborhood lead for the player's active investigation!
+    /// Generate a grounded, distinct role-based witness sighting, suspect alibi, or neighborhood lead!
     pub fn interview_about_case(
         &mut self,
         player_name: &str,
@@ -807,7 +816,11 @@ impl MysteryEngine {
         politics: &CityPolitics,
         year: u32,
     ) -> Option<(String, Option<String>)> {
-        // Pick the most relevant open case for this speaker (culprit, victim, patron, witness, or first open case)
+        // Pick the most relevant open case for this speaker:
+        // 1) Direct involvement (culprit, victim, patron, designated witness, or coworker/resident of crime scene!)
+        // 2) Fallback to first open case
+        let sp_work = society.citizens[speaker_id].workplace_id;
+        let sp_home = society.citizens[speaker_id].home_id;
         let case_idx = self
             .cases
             .iter()
@@ -816,7 +829,9 @@ impl MysteryEngine {
                     && (c.culprit_id == speaker_id
                         || c.victim_id == speaker_id
                         || c.patron_id == speaker_id
-                        || c.witness_ids.contains(&speaker_id))
+                        || c.witness_ids.contains(&speaker_id)
+                        || sp_work == Some(c.crime_scene_id)
+                        || sp_home == c.crime_scene_id)
             })
             .or_else(|| self.cases.iter().position(|c| c.status == CaseStatus::Open))?;
 
@@ -826,11 +841,18 @@ impl MysteryEngine {
         let speaker_name = society.citizens[speaker_id].full_name();
         let cul_cloak = cloak_color_word(culprit.cloak_color);
         let cul_prof = culprit.profession.as_str();
+        let cul_edu = culprit.education.as_str();
         let cul_age = age_bracket(culprit.age(year));
         let cul_district = &city.buildings[culprit.home_id].district;
+        let cul_rank = politics.citizen_rank(case.culprit_id).as_str();
         let cul_guild = politics
             .citizen_guild_name(case.culprit_id)
             .unwrap_or_else(|| "no guild".into());
+        let cul_work = culprit
+            .workplace_id
+            .map(|w| city.buildings[w].name.as_str())
+            .unwrap_or("the outer wards");
+        let cul_initial = culprit.surname.chars().next().unwrap_or('?');
 
         if !case.contributors.iter().any(|p| p == player_name) {
             case.contributors.push(player_name.to_string());
@@ -863,34 +885,93 @@ impl MysteryEngine {
 
         if speaker_id == case.victim_id || speaker_id == case.patron_id {
             let speech = format!(
-                "Thank the stars you're looking into '{}'! Inspect inside {scene_name} carefully — whoever did this seemed familiar with the lane and wore {cul_cloak} garb. Bring solid proof back to the Case Board!",
+                "Thank the stars you're looking into '{}'! Inspect both floors of {scene_name} carefully — whoever did this wore {cul_cloak} garb and knew their way around. Cross-check leads at the Grand Archive's Civic Census Roll!",
                 case.title
             );
-            let note = format!("{speaker_name} confirmed the incident at {scene_name} involved someone in {cul_cloak} garb.");
+            let note = format!("{speaker_name} (Patron/Victim) briefed you on {scene_name}: culprit wore {cul_cloak} garb.");
             if !case.witness_notes.contains(&note) {
                 case.witness_notes.push(note);
             }
             return Some((speech, Some(format!("Updated case brief for '{}'", case.title))));
         }
 
-        if case.witness_ids.contains(&speaker_id) {
-            let speech = format!(
-                "Now that you mention {scene_name}... I DID spot someone hurrying away! Looked like a {cul_prof} ({cul_age}) wearing {cul_cloak} cloth, heading straight toward the {cul_district}.",
-            );
-            let note = format!(
-                "Witness {speaker_name} saw a {cul_prof} ({cul_age}) in {cul_cloak} cloth leaving {scene_name} toward {cul_district}."
-            );
+        // Distinct role-based observational sightings for designated witnesses (AND coworkers at the crime scene!)
+        let is_scene_coworker = society.citizens[speaker_id].workplace_id == Some(case.crime_scene_id);
+        let witness_slot = case
+            .witness_ids
+            .iter()
+            .position(|&w| w == speaker_id)
+            .or_else(|| if is_scene_coworker { Some(speaker_id % 5) } else { None });
+
+        if let Some(slot) = witness_slot {
+            let (speech, note) = match slot % 5 {
+                0 => (
+                    format!(
+                        "I got a clear look near {scene_name}! Someone {cul_age} in a {cul_cloak} cloak hurried past the door — definitely looked like a {cul_prof}."
+                    ),
+                    format!("Sighting ({speaker_name}): Saw a {cul_age} {cul_prof} in a {cul_cloak} cloak leaving {scene_name}."),
+                ),
+                1 => (
+                    format!(
+                        "I watched them slip away from {scene_name} and head briskly toward the {cul_district} — they moved like someone who lives right over in that ward!"
+                    ),
+                    format!("Trail ({speaker_name}): Culprit fled {scene_name} heading straight toward the {cul_district}."),
+                ),
+                2 => (
+                    format!(
+                        "Before they ducked out of {scene_name}, I caught sight of their badge — a {cul_rank} of {cul_guild}! Check the Grand Archive Census Roll for {cul_guild} members."
+                    ),
+                    format!("Badge ({speaker_name}): Spotted a {cul_rank} badge of {cul_guild} at {scene_name}."),
+                ),
+                3 => {
+                    // Vouch for an innocent coworker/witness alibi + point toward culprit's workplace!
+                    let cleared = case
+                        .witness_ids
+                        .iter()
+                        .copied()
+                        .find(|&w| w != speaker_id && w != case.culprit_id)
+                        .map(|w| society.citizens[w].full_name())
+                        .unwrap_or_else(|| "the night watch".into());
+                    (
+                        format!(
+                            "I can vouch for {cleared} — they were right beside me the whole shift! If you want the real culprit behind {scene_name}, ask around {cul_work}."
+                        ),
+                        format!("Alibi ({speaker_name}): Cleared {cleared}; suspects someone tied to {cul_work}."),
+                    )
+                }
+                _ => (
+                    format!(
+                        "I heard someone call out a surname starting with '{cul_initial}' near {scene_name}, and the scrawl they left looked like {cul_edu} handwriting."
+                    ),
+                    format!("Lead ({speaker_name}): Overheard surname initial '{cul_initial}' ({cul_edu}) near {scene_name}."),
+                ),
+            };
             if !case.witness_notes.contains(&note) {
                 case.witness_notes.push(note);
             }
-            return Some((speech, Some(format!("Recorded witness sighting for '{}'", case.title))));
+            return Some((speech, Some(format!("Recorded sighting from {speaker_name} for '{}'", case.title))));
         }
 
-        // General citizen hearsay pointing the player toward the crime scene & witnesses
-        let speech = format!(
-            "Folks in the ward are talking about '{}'. If I were you, I'd inspect inside {scene_name} or ask someone who lives near the {cul_district} — word is someone from {cul_guild} is mixed up in it.",
-            case.title
-        );
+        // Unrelated passerby: point toward a REAL named witness at the crime scene OR the Grand Archive!
+        let witness_hint = case
+            .witness_ids
+            .get(speaker_id % case.witness_ids.len().max(1))
+            .map(|&wid| society.citizens[wid].full_name());
+        let speech = match (speaker_id % 3, witness_hint) {
+            (0, Some(wname)) => format!(
+                "I wasn't near {scene_name} myself, traveler, but {wname} works or lives nearby and saw something about '{}' — try asking them!",
+                case.title
+            ),
+            (1, _) => format!(
+                "People are whispering about '{}'. If you've found clues inside {scene_name}, take them to the Grand Archive of {} — the Civic Census Roll lists every resident's trade, guild, and street address!",
+                case.title, city.name
+            ),
+            _ => format!(
+                "I only heard rumors of '{}' at {scene_name}. Talk to the patron ({}) or staff inside {scene_name} — they'll know who was skulking about!",
+                case.title,
+                society.citizens[case.patron_id].full_name()
+            ),
+        };
         Some((speech, None))
     }
 
@@ -975,7 +1056,7 @@ impl MysteryEngine {
                     format!("After a brief non-lethal scuffle, you pin {cname} long enough to extract a confession (-24 stamina). Turn them in via [J]!"),
                     0,
                     -24.0,
-                    Some(format!("A brief scuffle broke out near {scene_name} as Wayfarer {player_name} cornered {cname}!")),
+                    Some(format!("A brief scuffle broke out near {scene_name} as {} cornered {cname}!", Self::wayfarer_label(player_name))),
                 ))
             }
             "hush_money" => {
@@ -1079,7 +1160,8 @@ impl MysteryEngine {
             let _ = politics.adjust_relation(victim_id, suspect_id, -35, -35, -30, cur_abs, "Caught red-handed", society, year);
 
             let headline = format!(
-                "Case Closed! Wayfarer {player_name} exposed {cname} for '{title}' — fined & demoted by the City Watch!"
+                "Case Closed! {} exposed {cname} for '{title}' — fined & demoted by the City Watch!",
+                Self::wayfarer_label(player_name)
             );
             self.cases[case_idx].status = CaseStatus::Solved;
             self.cases[case_idx].resolution_summary = Some(headline.clone());
@@ -1122,7 +1204,8 @@ impl MysteryEngine {
             wf.writ_standing = (wf.writ_standing - 8).max(0);
             wf.watch_fines_paid += fine;
             let headline = format!(
-                "False accusation! Wayfarer {player_name} wrongly accused {wrong_name} and was fined {fine}s by the Watch."
+                "False accusation! {} wrongly accused {wrong_name} and was fined {fine}s by the Watch.",
+                Self::wayfarer_label(player_name)
             );
             Ok((
                 false,
@@ -1228,10 +1311,15 @@ impl MysteryEngine {
         let mut root = Json::obj();
         root.push_kv("wayfarer", self.wayfarer_json(player_name, city, cur_abs));
 
-        let arr: Vec<Json> = self
-            .cases
-            .iter()
-            .rev()
+        // Sort cleanly: Open cases in ascending ID order (#1, #2, #3), then resolved cases newest-first
+        let mut ordered: Vec<&MysteryCase> = self.cases.iter().collect();
+        ordered.sort_by(|a, b| {
+            let a_open = a.status == CaseStatus::Open;
+            let b_open = b.status == CaseStatus::Open;
+            b_open.cmp(&a_open).then_with(|| if a_open { a.id.cmp(&b.id) } else { b.id.cmp(&a.id) })
+        });
+        let arr: Vec<Json> = ordered
+            .into_iter()
             .map(|c| {
                 let mut o = Json::obj();
                 o.push_kv("id", Json::Int(c.id as i64));
@@ -1551,7 +1639,7 @@ mod tests {
         let first_clue_id = live.mysteries.cases[0].clues[0].id;
 
         // Inspect clue as Co-op player 1
-        let (cid, _, ded) = live.mysteries.inspect_clue("WayfarerA", first_clue_id).unwrap();
+        let (cid, _, ded, _) = live.mysteries.inspect_clue("WayfarerA", first_clue_id).unwrap();
         assert_eq!(cid, case_id);
         assert!(!ded.is_empty());
 
@@ -1641,5 +1729,84 @@ mod tests {
         assert_eq!(wf_copy.home_inn_id, Some(home_id));
         assert!(wf_copy.discovered_buildings.contains(&home_id));
         assert!(wf_copy.heard_buildings.contains(&target_b.id));
+    }
+
+    #[test]
+    fn stage7b_archive_census_pinning_witness_sightings_and_address_directions_work() {
+        let p = Planet::generate(4242, 3);
+        let r = RegionHistory::generate(&p, 0);
+        let c = City::generate(&r, r.flagship_settlement_id);
+        let s = Society::generate(&p, &r, &c);
+        let mut live = LiveWorld::new(&c, &s);
+        let pid: u64 = 1;
+        let _agent = live.add_player(pid, "Wayfarer".into(), &c);
+        let cur_abs = abs_day(live.year, live.day_of_year);
+
+        // 1. Archive Civic Census Roll lists all living citizens with public civic data (and no cloak_color!)
+        let roll = live.politics.archive_census_json("Wayfarer", &c, &s, live.year);
+        let roll_str = roll.encode();
+        assert!(roll_str.contains("\"home_district\""), "Census roll should expose home_district");
+        assert!(!roll_str.contains("cloak_color"), "Tax rolls must not leak field-observed cloak_color");
+
+        // 2. Pinning a citizen from Archive sets observed_cloak = None; meeting them in person logs observed_cloak!
+        let case0 = live.mysteries.cases[0].clone();
+        let cul_id = case0.culprit_id;
+        assert!(live.politics.pin_citizen_record("Wayfarer", cul_id, cur_abs, "Pinned from Archive", &s));
+        assert!(live.politics.notebooks.get("Wayfarer").unwrap().citizens.get(&cul_id).unwrap().observed_cloak.is_none());
+
+        // 3. Pinned citizen's home address appears automatically in Ask Directions targets!
+        let npc_id = case0.witness_ids[0];
+        let dlg = live.talk_to_npc(pid, npc_id, "greeting", &c, &s).unwrap();
+        let cul_home_name = &c.buildings[s.citizens[cul_id].home_id].name;
+        assert!(
+            dlg.direction_targets.iter().any(|(_, lbl)| lbl.contains(cul_home_name)),
+            "Expected pinned suspect's home address '{cul_home_name}' in Ask Directions targets!"
+        );
+        // Meeting npc_id in person recorded their observed_cloak!
+        assert!(live.politics.notebooks.get("Wayfarer").unwrap().citizens.get(&npc_id).unwrap().observed_cloak.is_some());
+
+        // 4. Distinct role-based witness sightings across multiple witnesses log distinct notes on Case Board!
+        assert!(case0.witness_ids.len() >= 2);
+        let (sp0, _) = live.mysteries.interview_about_case("Wayfarer", case0.witness_ids[0], &c, &s, &live.politics, live.year).unwrap();
+        let (sp1, _) = live.mysteries.interview_about_case("Wayfarer", case0.witness_ids[1], &c, &s, &live.politics, live.year).unwrap();
+        assert_ne!(sp0, sp1, "Different witnesses should give distinct observational sightings!");
+        assert!(live.mysteries.cases[0].witness_notes.len() >= 2, "Witness sightings must log into case.witness_notes");
+
+        // 5. Inspecting Clue #4 (hidden stash) auto-pins culprit into Notebook!
+        if let Some(stash) = case0.clues.iter().find(|cl| cl.is_hidden_stash) {
+            let pid2: u64 = 2;
+            let _a2 = live.add_player(pid2, "Sleuth".into(), &c);
+            let _ = live.inspect_clue_for_player(pid2, stash.id, &s).unwrap();
+            assert!(
+                live.politics.notebooks.get("Sleuth").unwrap().citizens.contains_key(&cul_id),
+                "Inspecting hidden stash must auto-pin the named culprit into Notebook!"
+            );
+        }
+
+        // 6. Clean Wayfarer label (no "Wayfarer Wayfarer" duplication!)
+        assert_eq!(MysteryEngine::wayfarer_label("Wayfarer"), "The Wayfarer");
+        assert_eq!(MysteryEngine::wayfarer_label("Ada"), "Wayfarer Ada");
+
+        // 7. Archive-pinned suspect stays prioritized in Ask Directions even with 12+ other Notebook contacts,
+        //    and a coworker at Case #2's crime scene discusses Case #2 (not Case #1)!
+        if live.mysteries.cases.len() >= 2 {
+            let c2 = live.mysteries.cases[1].clone();
+            if let Some(cw) = s.living_ids.iter().copied().find(|&id| {
+                s.citizens[id].workplace_id == Some(c2.crime_scene_id)
+                    && id != c2.culprit_id
+                    && id != c2.patron_id
+                    && !live.mysteries.cases[0].witness_ids.contains(&id)
+            }) {
+                let (sp_c2, _) = live
+                    .mysteries
+                    .interview_about_case("Wayfarer", cw, &c, &s, &live.politics, live.year)
+                    .unwrap();
+                let c2_scene = &c.buildings[c2.crime_scene_id].name;
+                assert!(
+                    sp_c2.contains(c2_scene),
+                    "Case #2 crime-scene coworker should discuss '{c2_scene}', got: {sp_c2}"
+                );
+            }
+        }
     }
 }

@@ -133,6 +133,13 @@ Upgrades the city's architectural proportions and turns multi-story buildings in
   - Upstairs rooms feature openable swinging interior doors (`[E]`) with brass room plates. Your Home Inn `Room 1` is freely accessible (resting `[E]` moves to your upstairs bed), while neighboring Inn rooms, upstairs shop lofts, and upper Watch/Guild offices enforce **Trespassing / Watch Suspicion**, and procedural mystery clues/hidden stashes can spawn upstairs.
 - **Indoor Camera & Exterior Culling**: Exterior doors continue culling entire multi-floor interiors beyond 30m; stepping indoors or climbing stairs smoothly tightens the 3rd-person camera behind the player and clamps below the current ceiling, with lit framed windows on every story.
 
+### Stage 7B — Grand Archive Civic Registry, Distinct Witness Sightings & Address Wayfinding
+Completes the detective deduction loop across every mystery archetype without breaking diegetic discovery or auto-solving cases:
+- **Physical Grand Archive Civic Census Roll**: Visiting the **Grand Archive of Riken** (and pressing `[E]` inside) unlocks a searchable **Civic Census Roll** filtering all living citizens by name/surname initial, profession, guild/Great House, home district, workplace, and age bracket. Players can **`Pin to Notebook`** any promising suspects (recording their public civic data & home address and adding them to the Formal Accusation dropdown) while **Cloak Color** remains a field observation logged only after visually meeting/speaking with a citizen.
+- **Diegetic Address Wayfinding & Parchment Map Tooltips**: Any residence address learned via the Archive Registry, Shop Charters, or evidence stashes unlocks directly inside NPC **`Ask Directions`** (pinning a `?` with natural landmark directions). Hovering any discovered building or house on the **Parchment Map** displays its name/address plaque tooltip.
+- **Distinct Role-Based Witness Sightings & Alibis**: Each case's designated witnesses hold unique observational leads (cloak color & build seen, direction fled / district, guild badge / rank, or vouching an innocent coworker's alibi) logged individually under **Witness Sightings** on the Case Board, while unrelated passersby point players toward the crime scene, named witnesses, or the Grand Archive.
+- **Detective UX Polish**: Floor-strict 3D clue inspection (`|dy| < 1.9m`), indoor-priority `Nearby Citizens` sorting, automatic suspect unlocking from inspected Shop Charters & Clue #4 stashes, clean Chronicle player phrasing, and ascending Case Board ordering.
+
 ---
 
 ## 4. Repository Layout

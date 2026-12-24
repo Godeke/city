@@ -2477,7 +2477,7 @@ impl LiveWorld {
             .map(|c| (c.id, c.title.clone(), c.hush_bribe_coin, c.confessed))
             .collect();
 
-        // Build Ask Directions targets (Home Inn + Open Case Crime Scenes + Key Civic Halls)
+        // Build Ask Directions targets (Home Inn + Open Case Crime Scenes + Known Suspect Residences + Key Civic Halls)
         let wf_lodg = self.mysteries.wayfarer_mut_city(&player_name, cur_abs, city).active_lodging_id();
         let mut direction_targets: Vec<(usize, String)> = Vec::new();
         if let Some(hid) = wf_lodg {
@@ -2486,6 +2486,39 @@ impl LiveWorld {
         for c in &self.mysteries.cases {
             if c.status == CaseStatus::Open && !direction_targets.iter().any(|(id, _)| *id == c.crime_scene_id) {
                 direction_targets.push((c.crime_scene_id, format!("Case Scene: {}", city.buildings[c.crime_scene_id].name)));
+            }
+        }
+        // Diegetic Address Wayfinding: prioritize Archive-pinned / clue-named suspects FIRST, then recent notebook citizens!
+        if let Some(nb) = self.politics.notebooks.get(&player_name) {
+            let mut pinned: Vec<&crate::sim::politics::KnownCitizenIntel> = nb.citizens.values().collect();
+            let is_priority = |ki: &crate::sim::politics::KnownCitizenIntel| -> bool {
+                ki.player_note.contains("Pinned")
+                    || ki.player_note.contains("Hidden Stash")
+                    || ki.player_note.contains("hidden stash")
+                    || ki.player_note.contains("Runner-Up")
+                    || !ki.player_note.is_empty()
+            };
+            pinned.sort_by(|a, b| {
+                is_priority(b)
+                    .cmp(&is_priority(a))
+                    .then_with(|| b.last_observed_day.cmp(&a.last_observed_day))
+                    .then_with(|| b.citizen_id.cmp(&a.citizen_id))
+            });
+            let mut addr_added = 0usize;
+            for ki in pinned {
+                if addr_added >= 14 {
+                    break;
+                }
+                if let Some(ct) = society.citizens.get(ki.citizen_id) {
+                    let hbid = ct.home_id;
+                    if !direction_targets.iter().any(|(id, _)| *id == hbid) {
+                        direction_targets.push((
+                            hbid,
+                            format!("Address: {} ({})", city.buildings[hbid].name, ct.full_name()),
+                        ));
+                        addr_added += 1;
+                    }
+                }
             }
         }
         for kind in [BuildingKind::Keep, BuildingKind::GuildHall, BuildingKind::Archive, BuildingKind::MarketHall, BuildingKind::Guardhouse, BuildingKind::Bakery, BuildingKind::Smithy] {
@@ -2577,13 +2610,17 @@ impl LiveWorld {
         }
     }
 
-    pub fn inspect_clue_for_player(&mut self, player_id: u64, clue_id: u32) -> Result<String, String> {
+    pub fn inspect_clue_for_player(&mut self, player_id: u64, clue_id: u32, society: &Society) -> Result<String, String> {
         let pname = self
             .players
             .get(&player_id)
             .map(|p| p.name.clone())
             .ok_or_else(|| "Unknown player".to_string())?;
-        let (_case_id, title, deduction) = self.mysteries.inspect_clue(&pname, clue_id)?;
+        let cur_abs = abs_day(self.year, self.day_of_year);
+        let (_case_id, title, deduction, named_culprit) = self.mysteries.inspect_clue(&pname, clue_id)?;
+        if let Some(cid) = named_culprit {
+            self.politics.pin_citizen_record(&pname, cid, cur_abs, "Named in hidden stash evidence", society);
+        }
         Ok(format!("Evidence Found — {title}: {deduction}"))
     }
 

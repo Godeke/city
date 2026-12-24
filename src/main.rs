@@ -322,6 +322,82 @@ fn handle_api(stream: &mut TcpStream, req: &HttpRequest, state: &AppState) -> st
             }
             write_json(stream, "404 Not Found", "{\"error\":\"Live world not active\"}")
         }
+        ("GET", "/api/archive/census") => {
+            let player_name = req
+                .query
+                .get("player")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Wayfarer");
+            let w = state.world.read().unwrap();
+            if let (Some(city), Some(soc), Some(live)) = (w.city.as_ref(), w.society.as_ref(), w.live.as_ref()) {
+                let archive_b = city
+                    .buildings
+                    .iter()
+                    .find(|b| b.kind == sim::stage3_city::BuildingKind::Archive);
+                // Physical Grand Archive desk check: player must be inside or right at the Archive doorway!
+                let at_archive = live.players.values().any(|p| {
+                    p.name.eq_ignore_ascii_case(player_name)
+                        && city.buildings.iter().any(|b| {
+                            b.kind == sim::stage3_city::BuildingKind::Archive
+                                && (b.contains_world(p.x, p.z)
+                                    || ((b.door_x - p.x).powi(2) + (b.door_z - p.z).powi(2)).sqrt() <= 6.5)
+                        })
+                });
+                if at_archive {
+                    let mut out = live.politics.archive_census_json(player_name, city, soc, live.year);
+                    out.push_kv("at_archive", Json::Bool(true));
+                    if let Some(ab) = archive_b {
+                        out.push_kv("archive_name", Json::str(&ab.name));
+                        out.push_kv("archive_street", Json::str(&ab.street_name));
+                    }
+                    return write_json(stream, "200 OK", &out.encode());
+                } else {
+                    let mut out = Json::obj();
+                    out.push_kv("at_archive", Json::Bool(false));
+                    out.push_kv(
+                        "archive_name",
+                        Json::str(archive_b.map(|b| b.name.as_str()).unwrap_or("Grand Archive")),
+                    );
+                    out.push_kv(
+                        "archive_street",
+                        Json::str(archive_b.map(|b| b.street_name.as_str()).unwrap_or("Northgate Avenue")),
+                    );
+                    out.push_kv("citizens", Json::arr(Vec::new()));
+                    return write_json(stream, "200 OK", &out.encode());
+                }
+            }
+            write_json(stream, "404 Not Found", "{\"error\":\"Live world not active\"}")
+        }
+        ("POST", "/api/notebook/pin") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let parsed = Json::parse(&body_str).unwrap_or_else(|_| Json::obj());
+            let player_name = parsed
+                .get("player")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Wayfarer")
+                .to_string();
+            let cid = parsed.get("citizen_id").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let source = parsed
+                .get("source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Pinned from Grand Archive Census Roll");
+            let mut w = state.world.write().unwrap();
+            let World { society, live, .. } = &mut *w;
+            if let (Some(soc), Some(lv)) = (society.as_ref(), live.as_mut()) {
+                let cur_abs = sim::politics::abs_day(lv.year, lv.day_of_year);
+                let newly = lv.politics.pin_citizen_record(&player_name, cid, cur_abs, source, soc);
+                let cname = soc.citizens.get(cid).map(|c| c.full_name()).unwrap_or_default();
+                let mut o = Json::obj();
+                o.push_kv("ok", Json::Bool(true));
+                o.push_kv("newly_pinned", Json::Bool(newly));
+                o.push_kv("citizen_name", Json::str(cname));
+                return write_json(stream, "200 OK", &o.encode());
+            }
+            write_json(stream, "404 Not Found", "{\"error\":\"Live world not active\"}")
+        }
         ("GET", "/api/cases") => {
             let player_name = req
                 .query
@@ -730,8 +806,9 @@ fn handle_ws_command(client_id: u64, json: &Json, sender: &WsSender, state: &App
             let clue_id = json.get("clue_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             let res = {
                 let mut w = state.world.write().unwrap();
-                if let Some(ref mut lv) = w.live {
-                    lv.inspect_clue_for_player(client_id, clue_id)
+                let World { society, live, .. } = &mut *w;
+                if let (Some(s), Some(lv)) = (society.as_ref(), live.as_mut()) {
+                    lv.inspect_clue_for_player(client_id, clue_id, s)
                 } else {
                     Err("City not live".into())
                 }

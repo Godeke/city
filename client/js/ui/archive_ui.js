@@ -3,8 +3,9 @@ export class ArchiveUI {
     this.el = container;
     this.hooks = hooks || {};
     this.isOpen = false;
-    this.tab = 'cases'; // 'cases' | 'notebook' | 'journal' | 'books' | 'genealogy' | 'census' | 'economy'
+    this.tab = 'cases'; // 'map' | 'cases' | 'notebook' | 'journal' | 'books' | 'genealogy' | 'census' | 'economy'
     this.notebookSub = 'web'; // 'web' | 'buildings' | 'civic' | 'favors'
+    this.archiveSub = 'census_roll'; // 'census_roll' | 'books'
     this.books = [];
     this.society = null;
     this.cityData = null;
@@ -14,6 +15,8 @@ export class ArchiveUI {
     this.economy = null;
     this.notebook = null;
     this.casesData = null;
+    this.archiveCensus = null;
+    this.censusFilter = { q: '', prof: '', guild: '', district: '', age: '' };
     this.selectedWebNodeId = null;
     this.selectedBuildingId = null;
     this.selectedMapBldgId = null;
@@ -23,6 +26,33 @@ export class ArchiveUI {
 
   getPlayerName() {
     return this.hooks.getPlayerName ? this.hooks.getPlayerName() : 'Wayfarer';
+  }
+
+  async refreshArchiveCensus() {
+    const pname = encodeURIComponent(this.getPlayerName());
+    const r = await fetch(`/api/archive/census?player=${pname}`);
+    if (r.ok) {
+      this.archiveCensus = await r.json();
+      if (this.isOpen && this.tab === 'books') this.render();
+    }
+  }
+
+  async pinCitizenFromArchive(cid, source = 'Pinned from Grand Archive Census Roll') {
+    const res = await fetch('/api/notebook/pin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ player: this.getPlayerName(), citizen_id: cid, source }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (this.archiveCensus && this.archiveCensus.citizens) {
+        const row = this.archiveCensus.citizens.find((c) => c.id === cid);
+        if (row) row.pinned = true;
+      }
+      await this.refreshNotebook();
+      return data;
+    }
+    return null;
   }
 
   async refreshEconomy() {
@@ -115,6 +145,7 @@ export class ArchiveUI {
       if (this.tab === 'economy') this.refreshEconomy();
       if (this.tab === 'notebook') this.refreshNotebook();
       if (this.tab === 'cases' || this.tab === 'map') this.refreshCases();
+      if (this.tab === 'books') this.refreshArchiveCensus();
       this.render();
     }
   }
@@ -140,7 +171,7 @@ export class ArchiveUI {
           <button class="btn-secondary ${this.tab === 'cases' ? 'active' : ''}" data-tab="cases">Cases (${openCasesCnt})</button>
           <button class="btn-secondary ${this.tab === 'notebook' ? 'active' : ''}" data-tab="notebook">Society (${knownCnt})</button>
           <button class="btn-secondary ${this.tab === 'journal' ? 'active' : ''}" data-tab="journal">Journal (${this.journalFacts.length})</button>
-          <button class="btn-secondary ${this.tab === 'books' ? 'active' : ''}" data-tab="books">Archive (${this.books.length})</button>
+          <button class="btn-secondary ${this.tab === 'books' ? 'active' : ''}" data-tab="books">Grand Archive</button>
           <button class="btn-secondary ${this.tab === 'genealogy' ? 'active' : ''}" data-tab="genealogy">Family Tree</button>
           <button class="btn-secondary ${this.tab === 'census' ? 'active' : ''}" data-tab="census">Census</button>
           <button class="btn-secondary ${this.tab === 'economy' ? 'active' : ''}" data-tab="economy">Economy</button>
@@ -157,6 +188,7 @@ export class ArchiveUI {
         if (this.tab === 'economy') this.refreshEconomy();
         if (this.tab === 'notebook') this.refreshNotebook();
         if (this.tab === 'cases' || this.tab === 'map') this.refreshCases();
+        if (this.tab === 'books') this.refreshArchiveCensus();
         this.render();
       });
     });
@@ -187,36 +219,7 @@ export class ArchiveUI {
           .join('');
       }
     } else if (this.tab === 'books') {
-      const book = this.books[this.selectedBookIdx] || this.books[0];
-      body.innerHTML = `
-        <div class="book-layout">
-          <div class="book-list">
-            ${this.books
-              .map(
-                (b, i) => `
-                <div class="card clickable ${i === this.selectedBookIdx ? 'selected' : ''}" data-bidx="${i}">
-                  <div class="card-title">${b.title}</div>
-                  <div class="meta">${b.category} • Y${b.year_written}</div>
-                </div>
-              `
-              )
-              .join('')}
-          </div>
-          <div class="book-reader">
-            ${book ? `
-              <h3 style="margin-top:0;color:var(--gold-bright);">${book.title}</h3>
-              <div class="meta" style="margin-bottom:10px;">By ${book.author} • Year ${book.year_written}</div>
-              ${book.chapters.map((ch) => `<p class="book-para">${ch}</p>`).join('')}
-            ` : '<p class="meta">No books loaded.</p>'}
-          </div>
-        </div>
-      `;
-      body.querySelectorAll('[data-bidx]').forEach((c) => {
-        c.addEventListener('click', () => {
-          this.selectedBookIdx = Number(c.dataset.bidx);
-          this.render();
-        });
-      });
+      this.renderGrandArchive(body);
     } else if (this.tab === 'genealogy') {
       const c = this.selectedCitizen;
       if (!c) {
@@ -338,8 +341,9 @@ export class ArchiveUI {
 
     body.innerHTML = `
       <div class="notebook-grid" style="height:100%;">
-        <div class="web-canvas-wrap" style="background:#d9c8a3;border-color:#9e8253;">
+        <div class="web-canvas-wrap" style="background:#d9c8a3;border-color:#9e8253;position:relative;">
           <canvas id="parchment-map-canvas" class="web-canvas"></canvas>
+          <div id="parchment-hover-tip" style="display:none;position:absolute;pointer-events:none;background:rgba(36,24,12,0.95);color:#f5e6c4;border:1px solid #c99d53;border-radius:6px;padding:4px 8px;font-size:11.5px;z-index:10;white-space:nowrap;box-shadow:0 3px 10px rgba(0,0,0,0.4);"></div>
           <div class="web-legend" style="background:rgba(48,34,18,0.92);color:#e8d8b5;">
             <span><strong style="color:#ffd266;">★</strong> Home Inn</span>
             <span><strong style="color:#422c16;">■</strong> Discovered</span>
@@ -499,7 +503,7 @@ export class ArchiveUI {
       const by = toY(b.z);
       const isLandmark = b.kind !== 'Residence';
       const sz = isHome ? 6.5 : isLandmark ? 5 : 3.2;
-      this._mapHits.push({ id: b.id, x: bx, y: by, r: Math.max(8, sz + 4) });
+      this._mapHits.push({ id: b.id, x: bx, y: by, r: Math.max(8, sz + 4), name: b.name, kind: b.kind, district: b.district, disc: isDisc });
 
       ctx.save();
       if (isHome) {
@@ -584,6 +588,33 @@ export class ArchiveUI {
     ctx.fillText('East Gate', toX(110), toY(-10));
     ctx.restore();
 
+    const tip = canvas.parentElement?.querySelector('#parchment-hover-tip');
+    canvas.onmousemove = (ev) => {
+      if (!tip) return;
+      const r = canvas.getBoundingClientRect();
+      const mx = ev.clientX - r.left;
+      const my = ev.clientY - r.top;
+      let hit = null;
+      for (const h of this._mapHits) {
+        if (Math.hypot(mx - h.x, my - h.y) <= h.r) {
+          hit = h;
+          break;
+        }
+      }
+      if (hit) {
+        tip.style.display = 'block';
+        tip.style.left = `${Math.min(r.width - 170, Math.max(8, mx + 12))}px`;
+        tip.style.top = `${Math.max(8, my - 28)}px`;
+        tip.innerHTML = `<strong>${hit.name}</strong> <span style="opacity:0.8;">(${hit.kind} • ${hit.district})</span>`;
+        canvas.style.cursor = 'pointer';
+      } else {
+        tip.style.display = 'none';
+        canvas.style.cursor = 'default';
+      }
+    };
+    canvas.onmouseleave = () => {
+      if (tip) tip.style.display = 'none';
+    };
     canvas.onclick = (ev) => {
       const r = canvas.getBoundingClientRect();
       const mx = ev.clientX - r.left;
@@ -817,10 +848,16 @@ export class ArchiveUI {
               ${freshnessBadge(sel)}
             </div>
             <div class="meta">
-              ${sel.profession} • ${sel.rank}
+              ${sel.age ? `Age ${sel.age} • ` : ''}${sel.profession} (${sel.education || '—'}) • ${sel.rank}
               ${sel.guild ? ` • ${sel.guild}` : ''}
               ${sel.house ? ` • ${sel.house}` : ''}
               ${sel.is_councilor ? ' • <span class="badge council">Councilor</span>' : ''}
+            </div>
+            <div class="meta" style="margin-top:4px;">
+              Work: <strong>${sel.workplace || 'Independent'}</strong> • Home: <strong>${sel.home_name || '—'}</strong>${sel.home_district ? ` (${sel.home_district})` : ''}
+            </div>
+            <div class="meta" style="margin-top:4px;">
+              Observed Cloak: <strong>${sel.observed_cloak || '<em>Not yet seen in person</em>'}</strong>
             </div>
             <div class="meta" style="color:var(--text);margin-top:6px;">
               <strong>Observed Goal:</strong>
@@ -999,6 +1036,33 @@ export class ArchiveUI {
       ctx.restore();
     }
 
+    const tip = canvas.parentElement?.querySelector('#parchment-hover-tip');
+    canvas.onmousemove = (ev) => {
+      if (!tip) return;
+      const r = canvas.getBoundingClientRect();
+      const mx = ev.clientX - r.left;
+      const my = ev.clientY - r.top;
+      let hit = null;
+      for (const h of this._mapHits) {
+        if (Math.hypot(mx - h.x, my - h.y) <= h.r) {
+          hit = h;
+          break;
+        }
+      }
+      if (hit) {
+        tip.style.display = 'block';
+        tip.style.left = `${Math.min(r.width - 170, Math.max(8, mx + 12))}px`;
+        tip.style.top = `${Math.max(8, my - 28)}px`;
+        tip.innerHTML = `<strong>${hit.name}</strong> <span style="opacity:0.8;">(${hit.kind} • ${hit.district})</span>`;
+        canvas.style.cursor = 'pointer';
+      } else {
+        tip.style.display = 'none';
+        canvas.style.cursor = 'default';
+      }
+    };
+    canvas.onmouseleave = () => {
+      if (tip) tip.style.display = 'none';
+    };
     canvas.onclick = (ev) => {
       const r = canvas.getBoundingClientRect();
       const mx = ev.clientX - r.left;
@@ -1247,6 +1311,219 @@ export class ArchiveUI {
         }
       });
     });
+  }
+
+  renderGrandArchive(body) {
+    body.innerHTML = `
+      <div class="topic-row" style="margin-bottom:10px;">
+        <button class="btn-secondary ${this.archiveSub === 'census_roll' ? 'active' : ''}" data-arcsub="census_roll">Civic Census Roll (Search Citizens)</button>
+        <button class="btn-secondary ${this.archiveSub === 'books' ? 'active' : ''}" data-arcsub="books">Chronicles &amp; Histories (${this.books.length})</button>
+      </div>
+      <div id="arc-sub-content"></div>
+    `;
+    body.querySelectorAll('[data-arcsub]').forEach((b) => {
+      b.addEventListener('click', () => {
+        this.archiveSub = b.dataset.arcsub;
+        if (this.archiveSub === 'census_roll') this.refreshArchiveCensus();
+        this.render();
+      });
+    });
+
+    const content = body.querySelector('#arc-sub-content');
+    if (this.archiveSub === 'books') {
+      const book = this.books[this.selectedBookIdx] || this.books[0];
+      content.innerHTML = `
+        <div class="book-layout">
+          <div class="book-list">
+            ${this.books
+              .map(
+                (b, i) => `
+                <div class="card clickable ${i === this.selectedBookIdx ? 'selected' : ''}" data-bidx="${i}">
+                  <div class="card-title">${b.title}</div>
+                  <div class="meta">${b.category} • Y${b.year_written}</div>
+                </div>
+              `
+              )
+              .join('')}
+          </div>
+          <div class="book-reader">
+            ${book ? `
+              <h3 style="margin-top:0;color:var(--gold-bright);">${book.title}</h3>
+              <div class="meta" style="margin-bottom:10px;">By ${book.author} • Year ${book.year_written}</div>
+              ${book.chapters.map((ch) => `<p class="book-para">${ch}</p>`).join('')}
+            ` : '<p class="meta">No books loaded.</p>'}
+          </div>
+        </div>
+      `;
+      content.querySelectorAll('[data-bidx]').forEach((c) => {
+        c.addEventListener('click', () => {
+          this.selectedBookIdx = Number(c.dataset.bidx);
+          this.render();
+        });
+      });
+      return;
+    }
+
+    // Physical Grand Archive Civic Census Roll!
+    const data = this.archiveCensus;
+    if (!data) {
+      content.innerHTML = '<p class="meta">Checking Grand Archive registry desk...</p>';
+      return;
+    }
+    if (!data.at_archive) {
+      content.innerHTML = `
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">Physical Civic Census Roll — ${data.archive_name || 'Grand Archive'}</span>
+            <span class="badge aging">Visit Required</span>
+          </div>
+          <p class="meta" style="color:var(--text);line-height:1.55;">
+            The city's complete Civic Census Roll — listing every citizen's name, age, profession, guild, workplace, and street address — is kept on parchment ledgers inside <strong>${data.archive_name || 'Grand Archive'}</strong> on <strong>${data.archive_street || 'Northgate Avenue'}</strong>.
+            <br/><br/>Walk inside the Archive and press <strong>[E]</strong> (or open this tab while inside) to search the rolls and <strong>Pin Suspects to your Notebook</strong>!
+          </p>
+        </div>
+      `;
+      return;
+    }
+
+    const allCits = data.citizens || [];
+    const uniq = (arr) => [...new Set(arr.filter(Boolean))].sort();
+    const profs = uniq(allCits.map((c) => c.profession));
+    const guilds = uniq(allCits.map((c) => c.guild));
+    const districts = uniq(allCits.map((c) => c.home_district));
+    const f = this.censusFilter;
+
+    content.innerHTML = `
+      <div class="card" style="margin-bottom:10px;">
+        <div class="card-header">
+          <span class="card-title">${data.archive_name} — Civic Census Roll (${allCits.length} Living Citizens)</span>
+          <span class="badge fresh">At Archive Desk</span>
+        </div>
+        <div class="meta" style="margin-bottom:8px;">
+          Cross-reference clue traits below (tax rolls do not record cloak color — verify clothing visually in the field!). Pin promising suspects to add them to your Notebook, Accusation Board &amp; Ask Directions.
+        </div>
+        <div style="display:grid;grid-template-columns:1.4fr 1fr 1fr 1fr 0.9fr auto;gap:6px;align-items:center;">
+          <input id="arc-q" type="text" placeholder="Name, initial, shop, street..." value="${(f.q || '').replace(/"/g, '&quot;')}" style="background:#0d131c;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:12px;" />
+          <select id="arc-prof" style="background:#0d131c;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px;font-size:12px;">
+            <option value="">All Professions</option>
+            ${profs.map((p) => `<option value="${p}" ${f.prof === p ? 'selected' : ''}>${p}</option>`).join('')}
+          </select>
+          <select id="arc-guild" style="background:#0d131c;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px;font-size:12px;">
+            <option value="">All Guilds</option>
+            ${guilds.map((g) => `<option value="${g}" ${f.guild === g ? 'selected' : ''}>${g}</option>`).join('')}
+          </select>
+          <select id="arc-dist" style="background:#0d131c;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px;font-size:12px;">
+            <option value="">All Districts</option>
+            ${districts.map((d) => `<option value="${d}" ${f.district === d ? 'selected' : ''}>${d}</option>`).join('')}
+          </select>
+          <select id="arc-age" style="background:#0d131c;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px;font-size:12px;">
+            <option value="">All Ages</option>
+            <option value="young" ${f.age === 'young' ? 'selected' : ''}>Young (&lt;26)</option>
+            <option value="prime" ${f.age === 'prime' ? 'selected' : ''}>Prime (26–41)</option>
+            <option value="mid" ${f.age === 'mid' ? 'selected' : ''}>Mid (42–57)</option>
+            <option value="older" ${f.age === 'older' ? 'selected' : ''}>Older (58+)</option>
+          </select>
+          <button id="arc-clear" class="btn-secondary" style="font-size:11px;padding:6px 8px;">Clear</button>
+        </div>
+      </div>
+      <div id="arc-census-results"></div>
+    `;
+
+    const renderRows = () => {
+      const q = (this.censusFilter.q || '').trim().toLowerCase();
+      const pf = this.censusFilter.prof;
+      const gf = this.censusFilter.guild;
+      const df = this.censusFilter.district;
+      const af = this.censusFilter.age;
+
+      const matches = allCits.filter((c) => {
+        if (pf && c.profession !== pf) return false;
+        if (gf && c.guild !== gf) return false;
+        if (df && c.home_district !== df) return false;
+        if (af === 'young' && c.age >= 26) return false;
+        if (af === 'prime' && (c.age < 26 || c.age >= 42)) return false;
+        if (af === 'mid' && (c.age < 42 || c.age >= 58)) return false;
+        if (af === 'older' && c.age < 58) return false;
+        if (q) {
+          if (q.length === 1) {
+            // Single-letter query checks surname initial OR given-name initial cleanly!
+            if (!c.surname.toLowerCase().startsWith(q) && !c.name.toLowerCase().startsWith(q)) return false;
+          } else {
+            const hay = `${c.name} ${c.profession} ${c.education} ${c.rank} ${c.guild || ''} ${c.house || ''} ${c.workplace || ''} ${c.home_name} ${c.home_district}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+        }
+        return true;
+      });
+
+      const resEl = content.querySelector('#arc-census-results');
+      const shown = matches.slice(0, 45);
+      resEl.innerHTML = `
+        <div class="meta" style="margin-bottom:6px;">Showing <strong>${shown.length}</strong> of <strong>${matches.length}</strong> matching citizens</div>
+        ${shown
+          .map(
+            (c) => `
+            <div class="card" style="padding:8px 10px;margin-bottom:6px;">
+              <div class="card-header">
+                <span class="card-title" style="font-size:13px;">${c.name} <small style="color:var(--muted);">• Age ${c.age}</small></span>
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <button class="btn-secondary" data-arc-bio="${c.id}" style="font-size:11px;padding:3px 7px;">Bio</button>
+                  <button class="${c.pinned ? 'btn-secondary' : 'btn-primary'}" data-arc-pin="${c.id}" style="font-size:11px;padding:3px 8px;">
+                    ${c.pinned ? '✓ In Notebook' : 'Pin to Notebook'}
+                  </button>
+                </div>
+              </div>
+              <div class="meta">
+                <strong>${c.profession}</strong> (${c.education}) • ${c.rank}${c.guild ? ` • ${c.guild}` : ''}${c.house ? ` • ${c.house}` : ''}
+                <br/>Work: <strong>${c.workplace || 'Independent'}</strong> • Home: <strong>${c.home_name}</strong> (${c.home_district})
+              </div>
+            </div>
+          `
+          )
+          .join('') || '<div class="meta">No citizens match those filters.</div>'}
+      `;
+
+      resEl.querySelectorAll('[data-arc-bio]').forEach((btn) => {
+        btn.addEventListener('click', () => this.openCitizen(Number(btn.dataset.arcBio)));
+      });
+      resEl.querySelectorAll('[data-arc-pin]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const cid = Number(btn.dataset.arcPin);
+          btn.disabled = true;
+          const res = await this.pinCitizenFromArchive(cid);
+          if (res && this.hooks.onToast) {
+            this.hooks.onToast(`Pinned ${res.citizen_name} to your Notebook (home address now available in Ask Directions!).`);
+          }
+          renderRows();
+        });
+      });
+    };
+
+    content.querySelector('#arc-q').addEventListener('input', (e) => {
+      this.censusFilter.q = e.target.value;
+      renderRows();
+    });
+    content.querySelector('#arc-prof').addEventListener('change', (e) => {
+      this.censusFilter.prof = e.target.value;
+      renderRows();
+    });
+    content.querySelector('#arc-guild').addEventListener('change', (e) => {
+      this.censusFilter.guild = e.target.value;
+      renderRows();
+    });
+    content.querySelector('#arc-dist').addEventListener('change', (e) => {
+      this.censusFilter.district = e.target.value;
+      renderRows();
+    });
+    content.querySelector('#arc-age').addEventListener('change', (e) => {
+      this.censusFilter.age = e.target.value;
+      renderRows();
+    });
+    content.querySelector('#arc-clear').addEventListener('click', () => {
+      this.censusFilter = { q: '', prof: '', guild: '', district: '', age: '' };
+      this.render();
+    });
+    renderRows();
   }
 
   renderFavors(container, nb) {
