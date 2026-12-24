@@ -39,6 +39,44 @@ export class CityView {
     this.society = societySummary;
     this.hooks = hooks;
     this.tex = getCityTextures();
+    for (const pair of Object.values(this.tex)) {
+      if (pair?.map) pair.map.userData = { shared: true };
+      if (pair?.bumpMap) pair.bumpMap.userData = { shared: true };
+    }
+    this._interiorMats = {
+      plankMat: new THREE.MeshStandardMaterial({
+        color: 0xa48058,
+        map: this.tex.floorPlanks.map,
+        bumpMap: this.tex.floorPlanks.bumpMap,
+        bumpScale: 0.035,
+        roughness: 0.88,
+      }),
+      timberMat: new THREE.MeshStandardMaterial({
+        color: 0x5c4028,
+        map: this.tex.woodWall.map,
+        bumpMap: this.tex.woodWall.bumpMap,
+        bumpScale: 0.035,
+        roughness: 0.88,
+      }),
+      plasterMat: new THREE.MeshStandardMaterial({
+        color: 0xd8cdb8,
+        map: this.tex.halfTimber.map,
+        bumpMap: this.tex.halfTimber.bumpMap,
+        bumpScale: 0.03,
+        roughness: 0.9,
+      }),
+      iDoorMat: new THREE.MeshStandardMaterial({
+        color: 0x7a5030,
+        map: this.tex.doorPlanks.map,
+        bumpMap: this.tex.doorPlanks.bumpMap,
+        bumpScale: 0.035,
+        roughness: 0.85,
+      }),
+      brassMat: new THREE.MeshStandardMaterial({ color: 0xd9ad50, metalness: 0.6, roughness: 0.35 }),
+    };
+    for (const m of Object.values(this._interiorMats)) m.userData = { shared: true };
+    this.interiorLoads = 0;
+    this.interiorUnloads = 0;
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x88b4d8);
@@ -987,35 +1025,7 @@ export class CityView {
       colliders.push(this.makeObb(wx, wz, pw, pd, b.facing + rotLocal, floor));
     };
 
-    const plankMat = new THREE.MeshStandardMaterial({
-      color: 0xa48058,
-      map: this.tex.floorPlanks.map,
-      bumpMap: this.tex.floorPlanks.bumpMap,
-      bumpScale: 0.035,
-      roughness: 0.88,
-    });
-    const timberMat = new THREE.MeshStandardMaterial({
-      color: 0x5c4028,
-      map: this.tex.woodWall.map,
-      bumpMap: this.tex.woodWall.bumpMap,
-      bumpScale: 0.035,
-      roughness: 0.88,
-    });
-    const plasterMat = new THREE.MeshStandardMaterial({
-      color: 0xd8cdb8,
-      map: this.tex.halfTimber.map,
-      bumpMap: this.tex.halfTimber.bumpMap,
-      bumpScale: 0.03,
-      roughness: 0.9,
-    });
-    const iDoorMat = new THREE.MeshStandardMaterial({
-      color: 0x7a5030,
-      map: this.tex.doorPlanks.map,
-      bumpMap: this.tex.doorPlanks.bumpMap,
-      bumpScale: 0.035,
-      roughness: 0.85,
-    });
-    const brassMat = new THREE.MeshStandardMaterial({ color: 0xd9ad50, metalness: 0.6, roughness: 0.35 });
+    const { plankMat, timberMat, plasterMat, iDoorMat, brassMat } = this._interiorMats;
 
     const addSlab = (cx, yTop, cz, sw, sd) => {
       if (sw <= 0.1 || sd <= 0.1) return;
@@ -1266,16 +1276,54 @@ export class CityView {
     b._group.add(ig);
     this.buildingInteriors.set(b.id, ig);
     this.interiorColliders.set(b.id, colliders);
+    this.interiorLoads += 1;
+  }
+
+  disposeSubtree(root) {
+    if (!root) return;
+    root.traverse((obj) => {
+      if (obj.geometry) obj.geometry.dispose();
+      const mats = Array.isArray(obj.material) ? obj.material : (obj.material ? [obj.material] : []);
+      for (const m of mats) {
+        if (!m || m.userData?.shared) continue;
+        if (m.map && !m.map.userData?.shared) m.map.dispose();
+        if (m.bumpMap && !m.bumpMap.userData?.shared) m.bumpMap.dispose();
+        m.dispose();
+      }
+    });
   }
 
   unloadInterior(b) {
     const ig = this.buildingInteriors.get(b.id);
     if (ig) {
       b._group.remove(ig);
+      this.disposeSubtree(ig);
       this.buildingInteriors.delete(b.id);
+      this.interiorUnloads += 1;
     }
     this.interiorColliders.delete(b.id);
     b._interiorDoors = [];
+  }
+
+  getClientMetrics() {
+    const info = this.renderer?.info || { memory: {}, render: {} };
+    const pm = typeof performance !== 'undefined' && performance.memory ? performance.memory : null;
+    const toMB = (v) => Math.round((v / (1024 * 1024)) * 100) / 100;
+    return {
+      js_heap_used_mb: pm ? toMB(pm.usedJSHeapSize) : null,
+      js_heap_total_mb: pm ? toMB(pm.totalJSHeapSize) : null,
+      js_heap_limit_mb: pm ? toMB(pm.jsHeapSizeLimit) : null,
+      geometries: info.memory?.geometries ?? 0,
+      textures: info.memory?.textures ?? 0,
+      draw_calls: info.render?.calls ?? 0,
+      triangles: info.render?.triangles ?? 0,
+      loaded_interiors: this.buildingInteriors.size,
+      interior_loads: this.interiorLoads,
+      interior_unloads: this.interiorUnloads,
+      npc_meshes: this.npcMap.size,
+      clue_meshes: this.clueMeshes.size,
+      remote_players: this.remotePlayers.size,
+    };
   }
 
   toggleInteriorDoor(idr) {
@@ -1649,10 +1697,14 @@ export class CityView {
         entry.meta.carriedItem = carriedItem;
       }
 
-      // Update visible 3D carried item prop in the NPC's hands when it changes!
+      // Update visible 3D carried item prop in the NPC's hands (disposing old geometries/materials!)
       if (entry.group.userData.carriedKind !== carriedItem) {
         const slot = entry.group.userData.carrySlot;
-        while (slot.children.length > 0) slot.remove(slot.children[0]);
+        while (slot.children.length > 0) {
+          const old = slot.children[0];
+          slot.remove(old);
+          this.disposeSubtree(old);
+        }
         if (carriedItem) {
           slot.add(this.buildCarriedProp(carriedItem));
         }
@@ -1709,6 +1761,7 @@ export class CityView {
     for (const [pid, entry] of this.remotePlayers.entries()) {
       if (!seenPlayers.has(pid)) {
         this.scene.remove(entry.group);
+        this.disposeSubtree(entry.group);
         this.remotePlayers.delete(pid);
       }
     }
@@ -1735,6 +1788,7 @@ export class CityView {
     for (const [cid, ce] of this.clueMeshes.entries()) {
       if (!seenClues.has(cid)) {
         this.scene.remove(ce.group);
+        this.disposeSubtree(ce.group);
         this.clueMeshes.delete(cid);
       }
     }
@@ -1876,22 +1930,35 @@ export class CityView {
       }
     }
 
-    // 2. Nearby visible NPCs (3D distance ignores NPCs on other floors!)
+    // 2. Nearby visible NPCs (strict same-floor Y check & never through solid exterior walls!)
+    const curBid = this.currentBuilding ? this.currentBuilding.id : -1;
     for (const entry of this.npcMap.values()) {
       if (!entry.group.visible) continue;
-      const d = entry.curPos.distanceTo(this.playerPos);
+      if (Math.abs(entry.curPos.y - this.playerPos.y) > 1.9) continue;
+      const npcBid = entry.meta.insideBldg ?? -1;
+      if (curBid !== npcBid) {
+        // Only allow talking across a threshold if the building's front door is open and player is right at the door
+        const bCheck = curBid >= 0 ? this.currentBuilding : this.buildingById.get(npcBid);
+        if (!bCheck || !bCheck._doorOpen || Math.hypot(bCheck._doorWorldX - this.playerPos.x, bCheck._doorWorldZ - this.playerPos.z) > 2.6) {
+          continue;
+        }
+      }
+      const d = Math.hypot(entry.curPos.x - this.playerPos.x, entry.curPos.z - this.playerPos.z);
       if (d < 4.5 && d < bestD) {
         bestD = d;
         best = { kind: 'npc', data: entry.meta, dist: d };
       }
     }
 
-    // 3. Monuments
-    for (const m of this.city.monuments) {
-      const d = Math.hypot(m.x - this.playerPos.x, m.z - this.playerPos.z);
-      if (d < 5.0 && d < bestD) {
-        bestD = d;
-        best = { kind: 'monument', data: m, dist: d };
+    // 3. Monuments (ground-level only!)
+    if (this.playerFloor === 0 && !this.currentBuilding) {
+      for (const m of this.city.monuments) {
+        if (Math.abs(m.y - this.playerPos.y) > 2.2) continue;
+        const d = Math.hypot(m.x - this.playerPos.x, m.z - this.playerPos.z);
+        if (d < 5.0 && d < bestD) {
+          bestD = d;
+          best = { kind: 'monument', data: m, dist: d };
+        }
       }
     }
 
@@ -2117,5 +2184,9 @@ export class CityView {
     dom.removeEventListener('mousedown', this._onMouseDown);
     window.removeEventListener('mousemove', this._onMouseMove);
     window.removeEventListener('mouseup', this._onMouseUp);
+    for (const b of this.city.buildings) {
+      if (this.buildingInteriors.has(b.id)) this.unloadInterior(b);
+    }
+    this.disposeSubtree(this.scene);
   }
 }

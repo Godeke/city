@@ -12,13 +12,15 @@ use std::time::{Duration, Instant};
 use net::http::{HttpRequest, read_http_request, serve_static_file, write_json, write_response};
 use net::ws::{WsMessage, WsSender, compute_accept_key, read_ws_message};
 use sim::World;
-use util::json::Json;
+use util::json::{Json, f32_round};
+use util::metrics::{ServerMetrics, read_process_memory};
 use util::rng::Rng;
 
 struct AppState {
     world: RwLock<World>,
     clients: Mutex<Vec<(u64, WsSender)>>,
     next_client_id: Mutex<u64>,
+    metrics: Mutex<ServerMetrics>,
     client_dir: PathBuf,
 }
 
@@ -90,10 +92,13 @@ fn main() {
     };
 
     let client_dir = PathBuf::from("client");
+    let mut init_metrics = ServerMetrics::new();
+    init_metrics.record_sample(read_process_memory(), 0, 0, 0);
     let state = Arc::new(AppState {
         world: RwLock::new(world),
         clients: Mutex::new(Vec::new()),
         next_client_id: Mutex::new(1),
+        metrics: Mutex::new(init_metrics),
         client_dir,
     });
 
@@ -110,7 +115,7 @@ fn main() {
                 last = now;
                 tick_count += 1;
 
-                let payload = {
+                let (payload, sample_counts) = {
                     let mut w = st.world.write().unwrap();
                     let World {
                         region,
@@ -126,15 +131,31 @@ fn main() {
                         live.as_mut(),
                     ) {
                         lv.tick(dt, cty, reg, soc);
-                        if tick_count % 2 == 0 && !lv.players.is_empty() {
+                        let sc = if tick_count % 150 == 0 {
+                            let rel = lv.politics.relations.len();
+                            let facts: usize = soc.citizens.iter().map(|c| c.facts.len()).sum();
+                            Some((rel, facts))
+                        } else {
+                            None
+                        };
+                        let pl = if tick_count % 2 == 0 && !lv.players.is_empty() {
                             Some(lv.snapshot_json(soc).encode())
                         } else {
                             None
-                        }
+                        };
+                        (pl, sc)
                     } else {
-                        None
+                        (None, None)
                     }
                 };
+                {
+                    let mut m = st.metrics.lock().unwrap();
+                    m.total_ticks = tick_count;
+                    if let Some((rel, facts)) = sample_counts {
+                        let ws_cnt = st.clients.lock().unwrap().len();
+                        m.record_sample(read_process_memory(), rel, facts, ws_cnt);
+                    }
+                }
                 if let Some(msg) = payload {
                     st.broadcast(&msg);
                 }
@@ -397,6 +418,70 @@ fn handle_api(stream: &mut TcpStream, req: &HttpRequest, state: &AppState) -> st
                 return write_json(stream, "200 OK", &o.encode());
             }
             write_json(stream, "404 Not Found", "{\"error\":\"Live world not active\"}")
+        }
+        ("GET", "/api/metrics") => {
+            let mem = read_process_memory();
+            let ws_cnt = state.clients.lock().unwrap().len();
+            let w = state.world.read().unwrap();
+            let mut root = Json::obj();
+            root.push_kv("rss_bytes", Json::Int(mem.rss_bytes as i64));
+            root.push_kv("peak_rss_bytes", Json::Int(mem.peak_rss_bytes as i64));
+            root.push_kv("private_bytes", Json::Int(mem.private_bytes as i64));
+            root.push_kv("rss_mb", f32_round((mem.rss_bytes as f64 / (1024.0 * 1024.0)) as f32, 100.0));
+            root.push_kv("peak_rss_mb", f32_round((mem.peak_rss_bytes as f64 / (1024.0 * 1024.0)) as f32, 100.0));
+            root.push_kv("private_mb", f32_round((mem.private_bytes as f64 / (1024.0 * 1024.0)) as f32, 100.0));
+            root.push_kv("ws_clients", Json::Int(ws_cnt as i64));
+
+            let mut cols = Json::obj();
+            let mut rel_cnt = 0usize;
+            let mut facts_cnt = 0usize;
+            if let (Some(city), Some(soc), Some(live)) = (w.city.as_ref(), w.society.as_ref(), w.live.as_ref()) {
+                rel_cnt = live.politics.relations.len();
+                facts_cnt = soc.citizens.iter().map(|c| c.facts.len()).sum();
+                let bio_cnt: usize = soc.citizens.iter().map(|c| c.biography.len()).sum();
+                let nb_cits: usize = live.politics.notebooks.values().map(|n| n.citizens.len()).sum();
+                let nb_edges: usize = live.politics.notebooks.values().map(|n| n.edges.len()).sum();
+                let active_clues: usize = live
+                    .mysteries
+                    .cases
+                    .iter()
+                    .filter(|c| c.status == sim::mysteries::CaseStatus::Open)
+                    .map(|c| c.clues.len())
+                    .sum();
+                root.push_kv("clock", Json::str(live.formatted_clock()));
+                root.push_kv("time_scale", f32_round(live.time_scale, 10.0));
+                cols.push_kv("buildings", Json::Int(city.buildings.len() as i64));
+                cols.push_kv("living_citizens", Json::Int(soc.living_ids.len() as i64));
+                cols.push_kv("total_citizens", Json::Int(soc.citizens.len() as i64));
+                cols.push_kv("agents", Json::Int(live.agents.len() as i64));
+                cols.push_kv("players_online", Json::Int(live.players.len() as i64));
+                cols.push_kv("relations", Json::Int(rel_cnt as i64));
+                cols.push_kv("goals", Json::Int(live.politics.goals.len() as i64));
+                cols.push_kv("notebooks", Json::Int(live.politics.notebooks.len() as i64));
+                cols.push_kv("notebook_citizens", Json::Int(nb_cits as i64));
+                cols.push_kv("notebook_edges", Json::Int(nb_edges as i64));
+                cols.push_kv("cases_total", Json::Int(live.mysteries.cases.len() as i64));
+                cols.push_kv("clues_active", Json::Int(active_clues as i64));
+                cols.push_kv("council_history", Json::Int(live.politics.council_history.len() as i64));
+                cols.push_kv("shortages", Json::Int(live.economy.shortages.len() as i64));
+                cols.push_kv("nav_log", Json::Int(live.nav_log.len() as i64));
+                cols.push_kv("recent_feed", Json::Int(live.recent_feed.len() as i64));
+                cols.push_kv("citizen_facts", Json::Int(facts_cnt as i64));
+                cols.push_kv("citizen_biographies", Json::Int(bio_cnt as i64));
+            }
+            root.push_kv("collections", cols);
+
+            let (uptime_sec, total_ticks, history) = {
+                let mut m = state.metrics.lock().unwrap();
+                if req.query.get("sample").map(|v| v == "1").unwrap_or(false) || m.samples.is_empty() {
+                    m.record_sample(mem, rel_cnt, facts_cnt, ws_cnt);
+                }
+                (m.uptime_sec(), m.total_ticks, m.history_json())
+            };
+            root.push_kv("uptime_sec", Json::Int(uptime_sec as i64));
+            root.push_kv("total_ticks", Json::Int(total_ticks as i64));
+            root.push_kv("history", history);
+            write_json(stream, "200 OK", &root.encode())
         }
         ("GET", "/api/cases") => {
             let player_name = req

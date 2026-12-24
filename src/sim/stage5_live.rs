@@ -1476,8 +1476,19 @@ impl LiveWorld {
                 let nx = self.agents[idx].x + (dx / dist) * step;
                 let nz = self.agents[idx].z + (dz / dist) * step;
 
-                let allow_building_step = self.agents[idx].inside_building.is_some()
-                    || (self.agents[idx].station_idx.is_some() && self.agents[idx].path.len() <= 2);
+                let cur_x_now = self.agents[idx].x;
+                let cur_z_now = self.agents[idx].z;
+                let in_target_doorway = self.agents[idx].station_idx.is_some()
+                    && self.agents[idx].path.len() <= 8
+                    && self.agents[idx].target_building.map(|tb| {
+                        let b = &city.buildings[tb];
+                        b.contains_or_in_doorway(nx, nz) || b.contains_or_in_doorway(cur_x_now, cur_z_now)
+                    }).unwrap_or(false);
+                let exiting_doorway = self.agents[idx].inside_building.map(|ib| {
+                    let b = &city.buildings[ib];
+                    b.contains_or_in_doorway(nx, nz) || b.contains_or_in_doorway(cur_x_now, cur_z_now)
+                }).unwrap_or(false);
+                let allow_building_step = self.agents[idx].inside_building.is_some() || in_target_doorway || exiting_doorway;
 
                 if !allow_building_step && !city.nav.is_world_walkable(nx, nz) {
                     let obstacle = describe_obstacle_at(city, nx, nz);
@@ -1489,15 +1500,24 @@ impl LiveWorld {
                         self.agents[idx].x = wx;
                         self.agents[idx].z = wz;
                     }
-                    self.record_nav_block(cid, citizen_name.clone(), cur_x, cur_z, obstacle, "rerouted_astar");
                     let tx = self.agents[idx].target_x;
                     let tz = self.agents[idx].target_z;
+                    let tfl = self.agents[idx].target_floor;
                     let dest_b = if self.agents[idx].station_idx.is_some() {
                         self.agents[idx].target_building
                     } else {
                         None
                     };
-                    self.assign_route(idx, tx, tz, dest_b, city, &citizen_name);
+                    if self.agents[idx].blocked_hits >= 4 && dest_b.is_none() {
+                        // Repeated outdoor wall hits on a stroll/errand: break loop by picking a fresh open street spot!
+                        self.agents[idx].blocked_hits = 0;
+                        let (fx, fz) = pick_walkable_outdoor_spot(city, &mut self.rng, 12.0, 72.0);
+                        self.record_nav_block(cid, citizen_name.clone(), cur_x, cur_z, obstacle, "reassigned_clear_street");
+                        self.assign_route(idx, fx, fz, None, city, &citizen_name);
+                    } else {
+                        self.record_nav_block(cid, citizen_name.clone(), cur_x, cur_z, obstacle, "rerouted_astar");
+                        self.assign_route_floor(idx, tx, tz, tfl, dest_b, city, &citizen_name);
+                    }
                 } else {
                     self.agents[idx].x = nx;
                     self.agents[idx].z = nz;
@@ -1507,20 +1527,29 @@ impl LiveWorld {
                     if ((nx - lx).powi(2) + (nz - lz).powi(2)).sqrt() > 0.35 {
                         self.agents[idx].last_progress_pos = (nx, nz);
                         self.agents[idx].stuck_timer = 0.0;
+                        self.agents[idx].blocked_hits = 0;
                     } else {
                         self.agents[idx].stuck_timer += dt_real_sec;
                         if self.agents[idx].stuck_timer > 1.6 {
                             self.agents[idx].stuck_timer = 0.0;
                             self.agents[idx].blocked_hits += 1;
-                            self.record_nav_block(cid, citizen_name.clone(), nx, nz, "stalled_progress".into(), "rerouted_astar");
                             let tx = self.agents[idx].target_x;
                             let tz = self.agents[idx].target_z;
+                            let tfl = self.agents[idx].target_floor;
                             let dest_b = if self.agents[idx].station_idx.is_some() {
                                 self.agents[idx].target_building
                             } else {
                                 None
                             };
-                            self.assign_route(idx, tx, tz, dest_b, city, &citizen_name);
+                            if self.agents[idx].blocked_hits >= 3 && dest_b.is_none() {
+                                self.agents[idx].blocked_hits = 0;
+                                let (fx, fz) = pick_walkable_outdoor_spot(city, &mut self.rng, 12.0, 72.0);
+                                self.record_nav_block(cid, citizen_name.clone(), nx, nz, "stalled_progress".into(), "reassigned_clear_street");
+                                self.assign_route(idx, fx, fz, None, city, &citizen_name);
+                            } else {
+                                self.record_nav_block(cid, citizen_name.clone(), nx, nz, "stalled_progress".into(), "rerouted_astar");
+                                self.assign_route_floor(idx, tx, tz, tfl, dest_b, city, &citizen_name);
+                            }
                         }
                     }
                 }
@@ -1925,13 +1954,29 @@ impl LiveWorld {
                 }
             }
 
-            // Track indoor building occupancy & smooth multi-floor stair climbing elevation!
+            // Track PHYSICAL indoor building occupancy (including seamless doorway corridor so exiting NPCs never snag!)
+            let ax_now = self.agents[idx].x;
+            let az_now = self.agents[idx].z;
             let mut in_b = None;
-            if self.agents[idx].station_idx.is_some() {
+            if let Some(prev_b) = self.agents[idx].inside_building {
+                let pb = &city.buildings[prev_b];
+                if pb.contains_world(ax_now, az_now)
+                    || (!self.agents[idx].path.is_empty() && pb.contains_or_in_doorway(ax_now, az_now)
+                        && ((pb.door_x - ax_now).powi(2) + (pb.door_z - az_now).powi(2)).sqrt() > 0.75)
+                {
+                    in_b = Some(prev_b);
+                }
+            }
+            if in_b.is_none() {
                 if let Some(tb) = self.agents[idx].target_building {
-                    if city.buildings[tb].contains_world(self.agents[idx].x, self.agents[idx].z) {
+                    if city.buildings[tb].contains_world(ax_now, az_now) {
                         in_b = Some(tb);
                     }
+                }
+            }
+            if in_b.is_none() && !city.nav.is_world_walkable(ax_now, az_now) {
+                if let Some(b) = city.buildings.iter().find(|b| b.contains_world(ax_now, az_now)) {
+                    in_b = Some(b.id);
                 }
             }
             self.agents[idx].inside_building = in_b;
@@ -1971,8 +2016,25 @@ impl LiveWorld {
             grid.entry(cell).or_default().push(i);
         }
         let n_agents = self.agents.len();
+        // Precompute doorway / staircase transit flags so two NPCs NEVER deadlock or rubber-band in a doorway or stairwell!
+        let in_passage: Vec<bool> = self
+            .agents
+            .iter()
+            .map(|a| {
+                let near_door = a.inside_building.into_iter().chain(a.target_building).any(|bid| {
+                    let b = &city.buildings[bid];
+                    ((b.door_x - a.x).powi(2) + (b.door_z - a.z).powi(2)).sqrt() < 2.8
+                });
+                let on_stairs = a.floor != a.target_floor;
+                near_door || on_stairs
+            })
+            .collect();
+
         let mut push = vec![(0.0f32, 0.0f32); n_agents];
         for i in 0..n_agents {
+            if in_passage[i] {
+                continue;
+            }
             let ax = self.agents[i].x;
             let ay = self.agents[i].y;
             let az = self.agents[i].z;
@@ -1982,7 +2044,7 @@ impl LiveWorld {
                 for dx_c in -1..=1 {
                     if let Some(bucket) = grid.get(&(cx + dx_c, cz + dz_c)) {
                         for &j in bucket {
-                            if j <= i {
+                            if j <= i || in_passage[j] {
                                 continue;
                             }
                             // Never push NPCs standing on different floors!
@@ -2012,6 +2074,9 @@ impl LiveWorld {
             }
         }
         for i in 0..n_agents {
+            if in_passage[i] {
+                continue;
+            }
             if push[i].0 != 0.0 || push[i].1 != 0.0 {
                 let cand_x = (self.agents[i].x + push[i].0).clamp(-250.0, 250.0);
                 let cand_z = (self.agents[i].z + push[i].1).clamp(-250.0, 250.0);
@@ -3372,5 +3437,144 @@ mod tests {
         assert_eq!(stuck_errands, 0, "found {stuck_errands} outdoor errand workers standing idle!");
         assert!(saw_chat, "expected citizens to stop and chat face-to-face");
         assert!(saw_indoor_delivery, "expected carriers/shoppers to physically enter buildings for indoor handoffs");
+    }
+
+    #[test]
+    fn memory_soak_bounded_over_multi_week_simulation() {
+        use crate::util::metrics::read_process_memory;
+
+        let planet = Planet::generate(4242, 3);
+        let region = RegionHistory::generate(&planet, 0);
+        let city = City::generate(&region, region.flagship_settlement_id);
+        let mut society = Society::generate(&planet, &region, &city);
+        let mut live = LiveWorld::new(&city, &society);
+
+        live.add_player(1, "SoakTester".into(), &city);
+        live.time_scale = 40.0; // Accelerated multi-week soak!
+
+        let start_day = live.day_of_year;
+        let mem_start = read_process_memory();
+
+        // Simulate ~18+ full in-game days (3+ Council weeks, hundreds of deliveries, dinners, chats & rumors!)
+        // At time_scale=40 and dt=0.5s: dt_game_min = 0.5 * (40/60) * 40 = 13.33 game min/step -> 108 steps/day.
+        // 2000 steps ~= 18.5 full in-game days!
+        for _ in 0..2000 {
+            live.tick(0.5, &city, &region, &mut society);
+        }
+
+        let mem_end = read_process_memory();
+        let days_elapsed = if live.day_of_year >= start_day {
+            live.day_of_year - start_day
+        } else {
+            (120 - start_day) + live.day_of_year
+        };
+        assert!(days_elapsed >= 15, "Expected >=15 simulated days during soak, got {days_elapsed}");
+
+        // Verify ALL bounded collections stayed strictly within caps!
+        assert!(live.nav_log.len() <= 120, "nav_log exceeded cap: {}", live.nav_log.len());
+        assert!(live.recent_feed.len() <= 24, "recent_feed exceeded cap: {}", live.recent_feed.len());
+        assert!(live.economy.shortages.len() <= 10, "shortages exceeded cap: {}", live.economy.shortages.len());
+        assert!(live.politics.council_history.len() <= 16, "council_history exceeded cap: {}", live.politics.council_history.len());
+        assert!(
+            society.citizens.iter().all(|c| c.facts.len() <= 12),
+            "citizen facts exceeded per-citizen cap of 12!"
+        );
+        // Process RSS must be readable on Windows/Linux and must not leak (> 32 MB growth during soak)
+        if mem_start.rss_bytes > 0 && mem_end.rss_bytes > 0 {
+            let growth_mb = (mem_end.rss_bytes as f64 - mem_start.rss_bytes as f64) / (1024.0 * 1024.0);
+            assert!(
+                growth_mb < 32.0,
+                "Unexpected RSS memory growth during 18-day soak: +{growth_mb:.2} MB ({} -> {} bytes)",
+                mem_start.rss_bytes,
+                mem_end.rss_bytes
+            );
+        }
+    }
+
+    #[test]
+    fn multistory_doorway_entry_and_stair_climb_never_bounce_on_wall() {
+        let planet = Planet::generate(4242, 3);
+        let region = RegionHistory::generate(&planet, 0);
+        let city = City::generate(&region, region.flagship_settlement_id);
+        let mut society = Society::generate(&planet, &region, &city);
+        let mut live = LiveWorld::new(&city, &society);
+
+        live.add_player(1, "NavWatcher".into(), &city);
+
+        // Pick a regular adult worker whose workplace is a 2-story building with an upstairs workstation!
+        let (agent_idx, target_b_id, up_ws_idx) = live
+            .agents
+            .iter()
+            .enumerate()
+            .find_map(|(ai, a)| {
+                let c = &society.citizens[a.citizen_id];
+                if matches!(c.profession, Profession::Child | Profession::Guard | Profession::Elder) || a.cart_vendor_fixture.is_some() {
+                    return None;
+                }
+                let wid = c.workplace_id?;
+                let b = &city.buildings[wid];
+                if b.floors < 2 {
+                    return None;
+                }
+                let wsi = b.workstations.iter().position(|w| w.floor >= 1)?;
+                Some((ai, wid, wsi))
+            })
+            .expect("Expected a worker assigned to a 2-story building with an upstairs workstation");
+        let target_b = &city.buildings[target_b_id];
+        let up_ws = &target_b.workstations[up_ws_idx];
+        let (gx, gz) = target_b.local_to_world(up_ws.lx, up_ws.lz);
+
+        // Place this worker just outside their workplace front door during work hours and route them UPSTAIRS!
+        live.agents[agent_idx].shift_start = 8.0;
+        live.agents[agent_idx].shift_end = 18.0;
+        live.agents[agent_idx].lunch_hour = 13.0;
+        live.agents[agent_idx].station_timer = 40.0;
+        live.agents[agent_idx].haul = None;
+        live.agents[agent_idx].inside_building = None;
+        live.agents[agent_idx].floor = 0;
+        live.agents[agent_idx].x = target_b.door_x + target_b.facing.sin() * 2.0;
+        live.agents[agent_idx].z = target_b.door_z + target_b.facing.cos() * 2.0;
+        live.agents[agent_idx].y = city.terrain_height(live.agents[agent_idx].x, live.agents[agent_idx].z);
+        live.agents[agent_idx].target_building = Some(target_b.id);
+        live.agents[agent_idx].station_idx = Some(up_ws_idx);
+        live.agents[agent_idx].activity = Activity::Working;
+        live.agents[agent_idx].blocked_hits = 0;
+        let cname = society.citizens[live.agents[agent_idx].citizen_id].full_name();
+        live.assign_route_floor(agent_idx, gx, gz, up_ws.floor, Some(target_b.id), &city, &cname);
+
+        // Tick enough steps for the NPC to walk through the front door, climb all the way up the stairs, and reach Floor 2!
+        for _ in 0..90 {
+            live.tick(0.2, &city, &region, &mut society);
+            if live.agents[agent_idx].inside_building == Some(target_b.id)
+                && live.agents[agent_idx].floor >= 1
+                && live.agents[agent_idx].path.is_empty()
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            live.agents[agent_idx].inside_building,
+            Some(target_b.id),
+            "NPC failed to enter 2-story building '{}' (act={:?}, target_b={:?}, pos=({:.1},{:.1}), door=({:.1},{:.1}), path={:?})",
+            target_b.name,
+            live.agents[agent_idx].activity,
+            live.agents[agent_idx].target_building,
+            live.agents[agent_idx].x,
+            live.agents[agent_idx].z,
+            target_b.door_x,
+            target_b.door_z,
+            live.agents[agent_idx].path
+        );
+        assert!(
+            live.agents[agent_idx].floor >= 1 && live.agents[agent_idx].y > target_b.ground_y + target_b.floor_height * 0.75,
+            "NPC failed to climb upstairs to Floor 2 (floor={}, y={:.2})",
+            live.agents[agent_idx].floor,
+            live.agents[agent_idx].y
+        );
+        assert_eq!(
+            live.agents[agent_idx].blocked_hits, 0,
+            "NPC bounced on doorway wall during multi-story entry (blocked_hits={})",
+            live.agents[agent_idx].blocked_hits
+        );
     }
 }

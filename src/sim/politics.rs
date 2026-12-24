@@ -3378,8 +3378,13 @@ mod tests {
             .count();
         assert!(coworker_edges >= 10, "Expected automatic Coworker edges, got {coworker_edges}");
 
-        // Layered Fog-of-War Building Inspection: public visit vs. deep charter unlock
-        let shop_id = *live.politics.shop_owners.keys().next().unwrap();
+        // Layered Fog-of-War Building Inspection: public visit vs. deep charter unlock (pick non-Archive shop!)
+        let shop_id = *live
+            .politics
+            .shop_owners
+            .keys()
+            .find(|&&bid| c.buildings[bid].kind != BuildingKind::Archive)
+            .unwrap();
         let cur_abs = abs_day(live.year, 14);
         live.politics.record_building_visit("Wayfarer", shop_id, false, &c, &s, cur_abs);
         let pub_json = live

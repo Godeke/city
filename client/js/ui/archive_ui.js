@@ -16,6 +16,10 @@ export class ArchiveUI {
     this.notebook = null;
     this.casesData = null;
     this.archiveCensus = null;
+    this.serverMetrics = null;
+    this.clientMetricHistory = [];
+    this.metricsAutoPoll = false;
+    this._metricsTimer = null;
     this.censusFilter = { q: '', prof: '', guild: '', district: '', age: '' };
     this.selectedWebNodeId = null;
     this.selectedBuildingId = null;
@@ -53,6 +57,34 @@ export class ArchiveUI {
       return data;
     }
     return null;
+  }
+
+  async refreshMetrics(recordSample = false) {
+    const url = recordSample ? '/api/metrics?sample=1' : '/api/metrics';
+    const r = await fetch(url);
+    if (r.ok) {
+      this.serverMetrics = await r.json();
+    }
+    if (this.hooks.getClientMetrics) {
+      const cm = this.hooks.getClientMetrics();
+      if (cm) {
+        this.clientMetricHistory.push({
+          t: Math.round(performance.now() / 1000),
+          heap: cm.js_heap_used_mb ?? 0,
+          geos: cm.geometries ?? 0,
+          texs: cm.textures ?? 0,
+        });
+        if (this.clientMetricHistory.length > 60) this.clientMetricHistory.shift();
+      }
+    }
+    if (this.isOpen && this.tab === 'metrics') this.render();
+  }
+
+  stopMetricsPoll() {
+    if (this._metricsTimer) {
+      clearInterval(this._metricsTimer);
+      this._metricsTimer = null;
+    }
   }
 
   async refreshEconomy() {
@@ -146,12 +178,16 @@ export class ArchiveUI {
       if (this.tab === 'notebook') this.refreshNotebook();
       if (this.tab === 'cases' || this.tab === 'map') this.refreshCases();
       if (this.tab === 'books') this.refreshArchiveCensus();
+      if (this.tab === 'metrics') this.refreshMetrics(true);
       this.render();
+    } else {
+      this.stopMetricsPoll();
     }
   }
 
   close() {
     this.isOpen = false;
+    this.stopMetricsPoll();
     this.el.classList.remove('open');
   }
 
@@ -175,6 +211,7 @@ export class ArchiveUI {
           <button class="btn-secondary ${this.tab === 'genealogy' ? 'active' : ''}" data-tab="genealogy">Family Tree</button>
           <button class="btn-secondary ${this.tab === 'census' ? 'active' : ''}" data-tab="census">Census</button>
           <button class="btn-secondary ${this.tab === 'economy' ? 'active' : ''}" data-tab="economy">Economy</button>
+          <button class="btn-secondary ${this.tab === 'metrics' ? 'active' : ''}" data-tab="metrics">Metrics</button>
         </div>
 
         <div class="archive-body" id="arc-body"></div>
@@ -189,6 +226,11 @@ export class ArchiveUI {
         if (this.tab === 'notebook') this.refreshNotebook();
         if (this.tab === 'cases' || this.tab === 'map') this.refreshCases();
         if (this.tab === 'books') this.refreshArchiveCensus();
+        if (this.tab === 'metrics') {
+          this.refreshMetrics(true);
+        } else {
+          this.stopMetricsPoll();
+        }
         this.render();
       });
     });
@@ -278,6 +320,8 @@ export class ArchiveUI {
           .map((p) => `<div class="stat-row"><span>${p.name}</span><strong>${p.count}</strong></div>`)
           .join('')}
       `;
+    } else if (this.tab === 'metrics') {
+      this.renderMetrics(body);
     } else if (this.tab === 'economy') {
       const e = this.economy;
       if (!e) {
@@ -1524,6 +1568,128 @@ export class ArchiveUI {
       this.render();
     });
     renderRows();
+  }
+
+  renderSparkline(values, color = '#d4a853', unit = 'MB') {
+    if (!values || values.length < 2) {
+      return '<div class="meta">Collect 2+ samples (click Sample Now or enable Auto-Poll) to see trend line.</div>';
+    }
+    const w = 320, h = 68, pad = 6;
+    const min = Math.min(...values);
+    const max = Math.max(...values);
+    const span = Math.max(0.01, max - min);
+    const pts = values
+      .map((v, i) => {
+        const x = pad + (i / (values.length - 1)) * (w - pad * 2);
+        const y = h - pad - ((v - min) / span) * (h - pad * 2);
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      })
+      .join(' ');
+    const delta = values[values.length - 1] - values[0];
+    return `
+      <svg width="100%" viewBox="0 0 ${w} ${h}" style="background:#0c111a;border:1px solid var(--border);border-radius:6px;display:block;margin-top:6px;">
+        <polyline fill="none" stroke="${color}" stroke-width="2" points="${pts}" />
+      </svg>
+      <div class="meta" style="display:flex;justify-content:space-between;margin-top:3px;">
+        <span>Min ${min.toFixed(2)}${unit} • Max ${max.toFixed(2)}${unit}</span>
+        <span>Delta: <strong>${delta >= 0 ? '+' : ''}${delta.toFixed(2)}${unit}</strong> (${values.length} samples)</span>
+      </div>
+    `;
+  }
+
+  renderMetrics(body) {
+    const sm = this.serverMetrics;
+    const cm = this.hooks.getClientMetrics ? this.hooks.getClientMetrics() : null;
+    const fmtUp = (sec) => {
+      const h = Math.floor(sec / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      const s = sec % 60;
+      return h > 0 ? `${h}h ${m}m ${s}s` : m > 0 ? `${m}m ${s}s` : `${s}s`;
+    };
+    const srvHist = (sm?.history || []).map((x) => x.rss_mb);
+    const cliGeoHist = this.clientMetricHistory.map((x) => x.geos);
+    const cols = sm?.collections || {};
+
+    body.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap;">
+        <span class="meta">Real-time OS process memory, Rust collection bounds &amp; Three.js WebGL GPU resource telemetry</span>
+        <div style="display:flex;gap:6px;">
+          <button id="met-sample" class="btn-primary" style="font-size:12px;">Sample Now</button>
+          <button id="met-autopoll" class="btn-secondary ${this.metricsAutoPoll ? 'active' : ''}" style="font-size:12px;">
+            ${this.metricsAutoPoll ? 'Auto-Poll (2s): ON' : 'Auto-Poll (2s): OFF'}
+          </button>
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">Server Process Memory (Rust)</span>
+            <span class="badge fresh">${sm ? fmtUp(sm.uptime_sec || 0) : '—'}</span>
+          </div>
+          ${sm ? `
+            <div class="stat-row"><span>Working Set (RSS)</span><strong>${Number(sm.rss_mb).toFixed(2)} MB</strong></div>
+            <div class="stat-row"><span>Peak Working Set</span><strong>${Number(sm.peak_rss_mb).toFixed(2)} MB</strong></div>
+            <div class="stat-row"><span>Private Committed</span><strong>${Number(sm.private_mb).toFixed(2)} MB</strong></div>
+            <div class="stat-row"><span>Sim Clock &amp; Speed</span><strong>${sm.clock || '—'} (${sm.time_scale ?? 1}x)</strong></div>
+            <div class="stat-row"><span>Total Sim Ticks / WS Clients</span><strong>${sm.total_ticks} / ${sm.ws_clients}</strong></div>
+            ${this.renderSparkline(srvHist, '#7ee09a', ' MB')}
+          ` : '<p class="meta">Loading server metrics...</p>'}
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">Client Browser &amp; WebGL GPU</span>
+            <span class="badge">${cm ? `${cm.loaded_interiors} Interiors Live` : '—'}</span>
+          </div>
+          ${cm ? `
+            <div class="stat-row"><span>JS Heap Used / Total</span><strong>${cm.js_heap_used_mb !== null ? `${cm.js_heap_used_mb} / ${cm.js_heap_total_mb} MB` : 'N/A (non-Chromium)'}</strong></div>
+            <div class="stat-row"><span>Three.js GPU Geometries</span><strong>${cm.geometries}</strong></div>
+            <div class="stat-row"><span>Three.js GPU Textures</span><strong>${cm.textures}</strong></div>
+            <div class="stat-row"><span>WebGL Draw Calls / Triangles</span><strong>${cm.draw_calls} / ${cm.triangles.toLocaleString()}</strong></div>
+            <div class="stat-row"><span>Interior Loads / Unloads</span><strong>${cm.interior_loads} / ${cm.interior_unloads}</strong></div>
+            <div class="stat-row"><span>NPC / Clue / Player Meshes</span><strong>${cm.npc_meshes} / ${cm.clue_meshes} / ${cm.remote_players}</strong></div>
+            ${this.renderSparkline(cliGeoHist, '#74c7ec', ' geos')}
+          ` : '<p class="meta">Open the 3D City view to inspect WebGL GPU metrics.</p>'}
+        </div>
+      </div>
+
+      ${sm && sm.collections ? `
+        <div class="card" style="margin-top:10px;">
+          <div class="card-header">
+            <span class="card-title">Server Simulation Collections (Bounded Leak Audit)</span>
+            <span class="badge fresh">Live Counts</span>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(3, 1fr);gap:6px 14px;">
+            <div class="stat-row"><span>Buildings / Agents</span><strong>${cols.buildings} / ${cols.agents}</strong></div>
+            <div class="stat-row"><span>Living / Total Citizens</span><strong>${cols.living_citizens} / ${cols.total_citizens}</strong></div>
+            <div class="stat-row"><span>Social Relations</span><strong>${cols.relations}</strong></div>
+            <div class="stat-row"><span>Active Goals</span><strong>${cols.goals}</strong></div>
+            <div class="stat-row"><span>Citizen Facts (≤12/cit)</span><strong>${cols.citizen_facts}</strong></div>
+            <div class="stat-row"><span>Citizen Biographies</span><strong>${cols.citizen_biographies}</strong></div>
+            <div class="stat-row"><span>Notebooks (Cit / Edge)</span><strong>${cols.notebooks} (${cols.notebook_citizens}/${cols.notebook_edges})</strong></div>
+            <div class="stat-row"><span>Cases / Active Clues</span><strong>${cols.cases_total} / ${cols.clues_active}</strong></div>
+            <div class="stat-row"><span>Council History (≤16)</span><strong>${cols.council_history}</strong></div>
+            <div class="stat-row"><span>Nav Log (≤120)</span><strong>${cols.nav_log}</strong></div>
+            <div class="stat-row"><span>Chronicle Feed (≤24)</span><strong>${cols.recent_feed}</strong></div>
+            <div class="stat-row"><span>Shortages (≤10)</span><strong>${cols.shortages}</strong></div>
+          </div>
+        </div>
+      ` : ''}
+    `;
+
+    body.querySelector('#met-sample')?.addEventListener('click', () => this.refreshMetrics(true));
+    body.querySelector('#met-autopoll')?.addEventListener('click', () => {
+      this.metricsAutoPoll = !this.metricsAutoPoll;
+      this.stopMetricsPoll();
+      if (this.metricsAutoPoll) {
+        this._metricsTimer = setInterval(() => {
+          if (this.isOpen && this.tab === 'metrics') this.refreshMetrics(true);
+          else this.stopMetricsPoll();
+        }, 2000);
+      }
+      this.render();
+    });
   }
 
   renderFavors(container, nb) {

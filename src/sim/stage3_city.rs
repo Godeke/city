@@ -142,19 +142,23 @@ impl CityNavGrid {
                     let dz = wz - b.z;
                     let lx = dx * c - dz * s;
                     let lz = dx * s + dz * c;
-                    if lx.abs() < b.width * 0.5 + 0.65 && lz.abs() < b.depth * 0.5 + 0.65 {
+                    if lx.abs() < b.width * 0.5 + 0.55 && lz.abs() < b.depth * 0.5 + 0.55 {
                         cells[idx_of(gx, gz)] = 0;
                     }
                 }
             }
         }
 
-        // Ensure every building's exterior doorstep cell is explicitly walkable
+        // Ensure every building's exterior doorstep AND street-approach pad stay explicitly walkable
         for b in &city.buildings {
-            let gx = (((b.door_x - origin) / cs).floor() as isize).clamp(0, (dim - 1) as isize) as usize;
-            let gz = (((b.door_z - origin) / cs).floor() as isize).clamp(0, (dim - 1) as isize) as usize;
-            if cells[idx_of(gx, gz)] == 0 {
-                cells[idx_of(gx, gz)] = 1;
+            for ext in [0.0f32, 1.35f32, 2.2f32] {
+                let wx = b.door_x + b.facing.sin() * ext;
+                let wz = b.door_z + b.facing.cos() * ext;
+                let gx = (((wx - origin) / cs).floor() as isize).clamp(0, (dim - 1) as isize) as usize;
+                let gz = (((wz - origin) / cs).floor() as isize).clamp(0, (dim - 1) as isize) as usize;
+                if cells[idx_of(gx, gz)] == 0 {
+                    cells[idx_of(gx, gz)] = 1;
+                }
             }
         }
 
@@ -314,7 +318,12 @@ impl CityNavGrid {
         }
         raw.reverse();
 
-        let mut out = Vec::with_capacity(raw.len() / 2 + 2);
+        // Start cleanly at the start cell center if we began off-center, preventing diagonal wall-corner clipping!
+        let (scx, scz) = self.grid_to_world(sx, sz);
+        let mut out = Vec::with_capacity(raw.len() / 2 + 3);
+        if ((scx - from_x).powi(2) + (scz - from_z).powi(2)).sqrt() > 0.35 {
+            out.push((scx, scz));
+        }
         let mut last_dir: Option<(isize, isize)> = None;
         for i in 0..raw.len() {
             let is_last = i + 1 == raw.len();
@@ -498,6 +507,13 @@ impl Building {
     pub fn contains_world(&self, wx: f32, wz: f32) -> bool {
         let (lx, lz) = self.world_to_local(wx, wz);
         lx.abs() < self.width * 0.48 && lz.abs() < self.depth * 0.48
+    }
+
+    /// True if `(wx, wz)` is inside the building OR seamlessly passing through its front doorway corridor!
+    pub fn contains_or_in_doorway(&self, wx: f32, wz: f32) -> bool {
+        let (lx, lz) = self.world_to_local(wx, wz);
+        (lx.abs() < self.width * 0.49 && lz.abs() < self.depth * 0.49)
+            || (lx.abs() < 1.45 && lz >= self.depth * 0.42 && lz <= self.depth * 0.5 + 2.1)
     }
 
     pub fn floor_y_base(&self, floor: u8) -> f32 {

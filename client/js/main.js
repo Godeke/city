@@ -61,6 +61,7 @@ const archiveUI = new ArchiveUI(document.getElementById('archive-modal'), {
   getPlayerPos: () => (app.activeView && app.activeView.playerPos
     ? { x: app.activeView.playerPos.x, z: app.activeView.playerPos.z, yaw: app.activeView.playerYaw || 0 }
     : null),
+  getClientMetrics: () => (app.activeView && app.activeView.getClientMetrics ? app.activeView.getClientMetrics() : null),
   onTeleportToBuilding: (b) => {
     if (app.activeView && app.activeView.teleportTo && b.door) {
       const dx = b.x - b.door[0];
@@ -512,35 +513,51 @@ function renderCityHud() {
     });
   });
 
-  // Right panel: Nearby citizens (prioritize people INSIDE the same building as you, then sort by distance!)
+  // Right panel: Nearby citizens (prioritize people on the SAME FLOOR inside your building, then other floors, then outdoors!)
   let nearbyHtml = '<div class="meta">Connecting to live society...</div>';
   if (lv && lv.npcs && app.activeView && app.activeView.playerPos) {
     const px = app.activeView.playerPos.x;
+    const py = app.activeView.playerPos.y;
     const pz = app.activeView.playerPos.z;
     const myBldg = app.insideBuildingId;
     const sorted = lv.npcs
-      .map((row) => ({
-        id: row[0],
-        dist: Math.hypot(row[1] - px, row[3] - pz),
-        name: row[8],
-        prof: row[9],
-        act: row[10],
-        sameBldg: myBldg !== null && row[11] === myBldg,
-      }))
-      .sort((a, b) => (b.sameBldg - a.sameBldg) || (a.dist - b.dist))
+      .map((row) => {
+        const sameBldg = myBldg !== null && row[11] === myBldg;
+        const dy = row[2] - py;
+        const sameFloor = Math.abs(dy) <= 1.9;
+        return {
+          id: row[0],
+          dist: Math.hypot(row[1] - px, row[3] - pz),
+          dy,
+          name: row[8],
+          prof: row[9],
+          act: row[10],
+          sameBldg,
+          sameFloor,
+        };
+      })
+      .sort((a, b) => ((b.sameBldg && b.sameFloor) - (a.sameBldg && a.sameFloor)) || (b.sameBldg - a.sameBldg) || (a.dist - b.dist))
       .slice(0, 10);
 
     nearbyHtml = sorted
       .map(
-        (n) => `
-        <div class="card clickable" data-talk="${n.id}" style="${n.sameBldg ? 'border-color:rgba(212,168,83,0.45);' : ''}">
+        (n) => {
+          const floorTag = n.sameBldg
+            ? (n.sameFloor
+              ? '<strong style="color:var(--gold-bright);">Indoors</strong> • '
+              : `<span style="color:var(--muted);">${n.dy > 0 ? 'Upstairs' : 'Downstairs'}</span> • `)
+            : '';
+          const blockedFloor = n.sameBldg && !n.sameFloor ? (n.dy > 0 ? 'upstairs' : 'downstairs') : '';
+          return `
+        <div class="card clickable" data-talk="${n.id}" data-floor-block="${blockedFloor}" data-npc-name="${n.name.replace(/"/g, '&quot;')}" style="${n.sameBldg && n.sameFloor ? 'border-color:rgba(212,168,83,0.45);' : n.sameBldg ? 'opacity:0.72;' : ''}">
           <div class="card-header">
             <span class="card-title">${n.name}</span>
-            <span class="meta">${n.sameBldg ? '<strong style="color:var(--gold-bright);">Indoors</strong> • ' : ''}${Math.round(n.dist)}m</span>
+            <span class="meta">${floorTag}${Math.round(n.dist)}m</span>
           </div>
           <div class="meta">${n.prof} • ${n.act}</div>
         </div>
-      `
+      `;
+        }
       )
       .join('');
   }
@@ -565,7 +582,14 @@ function renderCityHud() {
   `;
 
   rightPanel.querySelectorAll('[data-talk]').forEach((c) => {
-    c.addEventListener('click', () => wsSend({ type: 'talk', citizen_id: Number(c.dataset.talk), topic: 'greeting' }));
+    c.addEventListener('click', () => {
+      const fb = c.dataset.floorBlock;
+      if (fb) {
+        showToast(`Head ${fb} to speak with ${c.dataset.npcName}.`);
+        return;
+      }
+      wsSend({ type: 'talk', citizen_id: Number(c.dataset.talk), topic: 'greeting' });
+    });
   });
   const chatIn = rightPanel.querySelector('#chat-input');
   const sendChat = () => {

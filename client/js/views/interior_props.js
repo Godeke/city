@@ -32,6 +32,9 @@ const MAT = {
   glassBlue: new THREE.MeshStandardMaterial({ color: 0x56a8e8, emissive: 0x0d2842, roughness: 0.2 }),
   parchment: new THREE.MeshStandardMaterial({ color: 0xf2e8cf, flatShading: true, roughness: 0.9 }),
 };
+for (const m of Object.values(MAT)) {
+  m.userData = { shared: true };
+}
 
 function box(w, h, d, mat, x = 0, y = 0, z = 0) {
   const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
