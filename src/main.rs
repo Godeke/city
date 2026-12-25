@@ -498,6 +498,26 @@ fn handle_api(stream: &mut TcpStream, req: &HttpRequest, state: &AppState) -> st
             }
             write_json(stream, "404 Not Found", "{\"error\":\"Live world not active\"}")
         }
+        ("GET", "/api/narrative") => {
+            let player_name = req
+                .query
+                .get("player")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Wayfarer");
+            let w = state.world.read().unwrap();
+            if let (Some(city), Some(soc), Some(live)) = (w.city.as_ref(), w.society.as_ref(), w.live.as_ref()) {
+                let (solved, writ) = live
+                    .mysteries
+                    .wayfarers
+                    .get(player_name)
+                    .map(|wf| (wf.cases_solved, wf.writ_standing))
+                    .unwrap_or((0, 10));
+                let nar = live.narrative.to_json(city, soc, solved, writ);
+                return write_json(stream, "200 OK", &nar.encode());
+            }
+            write_json(stream, "404 Not Found", "{\"error\":\"Live world not active\"}")
+        }
         ("POST", "/api/notebook/note") => {
             let body_str = String::from_utf8_lossy(&req.body);
             let parsed = Json::parse(&body_str).unwrap_or_else(|_| Json::obj());
@@ -985,6 +1005,38 @@ fn handle_ws_command(client_id: u64, json: &Json, sender: &WsSender, state: &App
                 }
             };
             send_action_result(sender, res);
+        }
+        "resolve_conspiracy" => {
+            let mastermind_id = json.get("mastermind_id").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let accomplice_id = json.get("accomplice_id").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let archetype = json.get("archetype").and_then(|v| v.as_str()).unwrap_or("");
+            let ending = json.get("ending").and_then(|v| v.as_str()).unwrap_or("expose");
+            let (res, broadcast_epilogue) = {
+                let mut w = state.world.write().unwrap();
+                let World { city, society, live, .. } = &mut *w;
+                if let (Some(c), Some(s), Some(l)) = (city.as_ref(), society.as_mut(), live.as_mut()) {
+                    match l.resolve_conspiracy_for_player(client_id, mastermind_id, accomplice_id, archetype, ending, c, s) {
+                        Ok((won, msg)) => {
+                            let epi = if won {
+                                let mut ev = Json::obj();
+                                ev.push_kv("type", Json::str("grand_resolution"));
+                                ev.push_kv("narrative", l.narrative.to_json(c, s, 99, 100));
+                                Some(ev.encode())
+                            } else {
+                                None
+                            };
+                            (Ok(msg), epi)
+                        }
+                        Err(e) => (Err(e), None),
+                    }
+                } else {
+                    (Err("City not live".into()), None)
+                }
+            };
+            send_action_result(sender, res);
+            if let Some(epi_msg) = broadcast_epilogue {
+                state.broadcast(&epi_msg);
+            }
         }
         _ => {}
     }

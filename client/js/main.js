@@ -101,7 +101,74 @@ const archiveUI = new ArchiveUI(document.getElementById('archive-modal'), {
   onFileAccusation: (caseId, suspectId, motive) => {
     wsSend({ type: 'file_accusation', case_id: caseId, suspect_id: suspectId, motive });
   },
+  onResolveConspiracy: (mastermindId, accompliceId, archetype, ending) => {
+    wsSend({
+      type: 'resolve_conspiracy',
+      mastermind_id: mastermindId,
+      accomplice_id: accompliceId,
+      archetype,
+      ending,
+    });
+  },
+  onShowEpilogue: (nar) => showVictoryEpilogue(nar),
 });
+
+function showVictoryEpilogue(nar) {
+  const modal = document.getElementById('epilogue-modal');
+  if (!modal || !nar || !nar.resolution) return;
+  const r = nar.resolution;
+  const cityName = app.cityData?.name || 'the City';
+  modal.innerHTML = `
+    <div class="archive-window" style="max-width:740px;border-color:rgba(212,168,83,0.75);box-shadow:0 24px 64px rgba(0,0,0,0.85);">
+      <div class="modal-header" style="border-bottom:1px solid rgba(212,168,83,0.3);padding-bottom:10px;">
+        <div>
+          <div class="badge fresh" style="margin-bottom:6px;">GRAND CONSPIRACY RESOLVED • YEAR ${r.year}, DAY ${r.day}</div>
+          <div class="modal-title" style="font-size:20px;color:#ffd28a;">${r.headline}</div>
+        </div>
+        <button id="epi-close" class="btn-secondary">✕</button>
+      </div>
+      <div class="archive-body" style="padding-top:12px;">
+        <div class="card" style="border-color:rgba(212,168,83,0.45);">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px 14px;">
+            <div class="stat-row"><span>Conspiracy Uncovered</span><strong>${r.conspiracy_title}</strong></div>
+            <div class="stat-row"><span>Ending Chosen</span><strong>${r.ending_title}</strong></div>
+            <div class="stat-row"><span>Mastermind</span><strong>${r.mastermind_name}</strong></div>
+            <div class="stat-row"><span>Accomplice</span><strong>${r.accomplice_name}${r.flawless ? ' (Flawless!)' : ' (Fled)'}</strong></div>
+            <div class="stat-row"><span>Resolved By</span><strong>${r.resolved_by}</strong></div>
+            <div class="stat-row"><span>Co-op Investigators</span><strong>${(r.contributors || []).join(', ') || r.resolved_by}</strong></div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:10px;background:rgba(28,22,14,0.65);border-color:rgba(212,168,83,0.35);">
+          <h3 style="margin-top:0;color:var(--gold-bright);">Historical Epilogue &amp; Century Forecast</h3>
+          ${(r.paragraphs || []).map((p) => `<p style="color:#f5e6c4;line-height:1.6;margin:8px 0;font-size:13.5px;">${p}</p>`).join('')}
+        </div>
+
+        <div class="delta-banner" style="margin-top:10px;">
+          <strong>Permanent World Changes:</strong> ${r.aftermath}
+        </div>
+
+        <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:14px;">
+          <button id="epi-continue" class="btn-primary">Continue Exploring ${cityName} (Endless Sandbox)</button>
+          <button id="epi-new-world" class="btn-secondary">Forge a New Planet</button>
+        </div>
+      </div>
+    </div>
+  `;
+  modal.classList.add('open');
+  const closeFn = () => {
+    modal.classList.remove('open');
+    modal.innerHTML = '';
+  };
+  modal.querySelector('#epi-close')?.addEventListener('click', closeFn);
+  modal.querySelector('#epi-continue')?.addEventListener('click', closeFn);
+  modal.querySelector('#epi-new-world')?.addEventListener('click', () => {
+    closeFn();
+    archiveUI.close();
+    seedInput.value = `realm-${Math.floor(100 + Math.random() * 899)}`;
+    btnGenerate.click();
+  });
+}
 const dialogueUI = new DialogueUI(document.getElementById('dialogue-modal'), {
   onAskTopic: (citizenId, topic) => wsSend({ type: 'talk', citizen_id: citizenId, topic }),
   onAcceptFavor: (citizenId) => {
@@ -310,7 +377,10 @@ async function openCityView(prefetchedCity = null, prefetchedSociety = null) {
           const idr = ctx.nearest.data;
           interactPrompt.textContent = `[E] ${idr.open ? 'Close' : 'Open'} ${idr.meta.label}${idr.meta.res ? ' (Private)' : ''}`;
         } else if (ctx.nearest.kind === 'clue') {
-          interactPrompt.textContent = `[E] Inspect Evidence: ${ctx.nearest.data.t}`;
+          const cd = ctx.nearest.data;
+          interactPrompt.textContent = cd.grand
+            ? `[E] ${cd.locked ? 'Sealed Grand Evidence' : 'Inspect Grand Mystery'}: ${cd.t}`
+            : `[E] Inspect Evidence: ${cd.t}`;
         } else if (ctx.nearest.kind === 'npc') {
           interactPrompt.textContent = `[E] Speak with ${ctx.nearest.data.name} (${ctx.nearest.data.profession})`;
         } else if (ctx.nearest.kind === 'monument') {
@@ -404,6 +474,15 @@ function renderCityHud() {
         ${me.suspicion > 1 ? ` • Watch Suspicion ${Math.round(me.suspicion)}%` : ''}
       </div>
     ` : ''}
+    ${lv && lv.narrative ? `
+      <div class="card clickable" id="hud-grand-card" style="margin-top:8px;border-color:${lv.narrative.resolved ? 'rgba(110,194,132,0.6)' : 'rgba(217,72,72,0.55)'};background:${lv.narrative.resolved ? 'rgba(22,52,32,0.35)' : 'rgba(54,20,24,0.35)'};">
+        <div class="card-header">
+          <span class="card-title" style="font-size:12px;color:#ffd28a;">${lv.narrative.resolved ? '★ Grand Mystery Resolved' : '✉ ' + lv.narrative.act_label}</span>
+        </div>
+        <div class="meta" style="color:var(--text);font-size:11px;line-height:1.35;margin-top:3px;">${lv.narrative.objective}</div>
+      </div>
+    ` : ''}
+
     <div style="margin-top:8px;display:grid;grid-template-columns:1fr 1.15fr auto;gap:5px;">
       <button id="btn-open-map" class="btn-secondary" style="padding:6px 5px;font-size:11.5px;min-width:0;">City Map</button>
       <button id="btn-open-cases" class="btn-primary" style="padding:6px 5px;font-size:11.5px;min-width:0;" title="Open Case Board &amp; Notebook [J]">Cases (${lv ? lv.open_cases_count ?? 2 : 2})</button>
@@ -468,6 +547,7 @@ function renderCityHud() {
   leftPanel.querySelectorAll('[data-scale]').forEach((b) => {
     b.addEventListener('click', () => wsSend({ type: 'set_timescale', scale: Number(b.dataset.scale) }));
   });
+  leftPanel.querySelector('#hud-grand-card')?.addEventListener('click', () => archiveUI.toggle('grand'));
   leftPanel.querySelector('#btn-open-map')?.addEventListener('click', () => archiveUI.toggle('map'));
   leftPanel.querySelector('#btn-open-cases').addEventListener('click', () => archiveUI.toggle('cases'));
   leftPanel.querySelector('#btn-pay-tab')?.addEventListener('click', () => wsSend({ type: 'pay_inn_tab' }));
@@ -672,10 +752,21 @@ function connectWs() {
       } else if (msg.type === 'action_result') {
         showToast(msg.message);
         app._lastHud = 0;
-        if (archiveUI.isOpen && archiveUI.tab === 'notebook') {
+        if (msg.ok && typeof msg.message === 'string' && msg.message.startsWith('GRAND MYSTERY —')) {
+          archiveUI.toggle('grand');
+        } else if (archiveUI.isOpen && archiveUI.tab === 'notebook') {
           archiveUI.refreshNotebook();
         } else if (archiveUI.isOpen && archiveUI.tab === 'cases') {
           archiveUI.refreshCases();
+        } else if (archiveUI.isOpen && archiveUI.tab === 'grand') {
+          archiveUI.refreshNarrative();
+        }
+      } else if (msg.type === 'grand_resolution') {
+        if (msg.narrative) {
+          archiveUI.narrative = msg.narrative;
+          if (archiveUI.isOpen && archiveUI.tab === 'grand') archiveUI.render();
+          archiveUI.close();
+          showVictoryEpilogue(msg.narrative);
         }
       } else if (msg.type === 'chat') {
         showToast(`${msg.from}: ${msg.text}`);

@@ -3,6 +3,8 @@ pub mod economy;
 #[allow(dead_code)]
 pub mod mysteries;
 #[allow(dead_code)]
+pub mod narrative;
+#[allow(dead_code)]
 pub mod politics;
 #[allow(dead_code)]
 pub mod stage1_planet;
@@ -80,7 +82,7 @@ impl World {
 
         let city = City::generate(region, sid);
         let society = Society::generate(&self.planet, region, &city);
-        let live = LiveWorld::new(&city, &society);
+        let live = LiveWorld::new_with_region(&city, Some(region), &society);
 
         self.city = Some(city);
         self.society = Some(society);
@@ -113,6 +115,7 @@ impl World {
             }
             live.politics.write_binary(&mut w);
             live.mysteries.write_binary(&mut w);
+            live.narrative.write_binary(&mut w);
         } else {
             w.write_bool(false);
         }
@@ -172,6 +175,7 @@ impl World {
                 let _ = live.politics.read_binary_into(&mut r);
                 live.politics.sync_economy_modifiers(&mut live.economy);
                 let _ = live.mysteries.read_binary_into(&mut r);
+                let _ = live.narrative.read_binary_into(&mut r);
             }
         }
         Ok(world)

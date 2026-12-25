@@ -2,6 +2,7 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::sim::economy::{CityEconomy, HaulOrder, good_def};
 use crate::sim::mysteries::{CaseStatus, MysteryEngine, build_landmark_directions};
+use crate::sim::narrative::GrandNarrative;
 use crate::sim::politics::{ActiveFavor, CityPolitics, EdictKind, GoalKind, abs_day};
 use crate::sim::stage2_region::RegionHistory;
 use crate::sim::stage3_city::{BuildingKind, City, FixtureKind};
@@ -311,6 +312,7 @@ pub struct LiveWorld {
     pub economy: CityEconomy,
     pub politics: CityPolitics,
     pub mysteries: MysteryEngine,
+    pub narrative: GrandNarrative,
     pub players: HashMap<u64, PlayerAgent>,
     pub recent_feed: Vec<String>,
     pub rng: Rng,
@@ -323,6 +325,10 @@ pub struct LiveWorld {
 
 impl LiveWorld {
     pub fn new(city: &City, society: &Society) -> Self {
+        Self::new_with_region(city, None, society)
+    }
+
+    pub fn new_with_region(city: &City, region: Option<&RegionHistory>, society: &Society) -> Self {
         let mut rng = Rng::from_seed(city.seed ^ 0x5000_0000);
         let mut economy = CityEconomy::init(city, &mut rng);
         let mut agents = Vec::with_capacity(society.living_ids.len());
@@ -507,7 +513,12 @@ impl LiveWorld {
         let politics = CityPolitics::init(city, society, society.current_year, 14, &mut rng);
         politics.sync_economy_modifiers(&mut economy);
         let mysteries = MysteryEngine::init(city, society, &politics, society.current_year, 14, &mut rng);
+        let narrative = GrandNarrative::init(city, region, society, &politics, society.current_year, &mut rng);
         let market = build_market_mirror(&economy);
+        let patron_banner = format!(
+            "Summons Awaits: {} prepaid your first night in Room 1 at {} before vanishing — check upstairs!",
+            narrative.patron_name, narrative.home_inn_name
+        );
 
         let mut live = Self {
             year: society.current_year,
@@ -520,11 +531,15 @@ impl LiveWorld {
             economy,
             politics,
             mysteries,
+            narrative,
             players: HashMap::new(),
-            recent_feed: vec![format!(
-                "Welcome to {}, Year {} (Spring). Bakers fired ovens before dawn, food carts are open on the plaza, and the City Council convenes tomorrow (Day 15).",
-                city.name, society.current_year
-            )],
+            recent_feed: vec![
+                format!(
+                    "Welcome to {}, Year {} (Spring). Bakers fired ovens before dawn, food carts are open on the plaza, and the City Council convenes tomorrow (Day 15).",
+                    city.name, society.current_year
+                ),
+                patron_banner,
+            ],
             rng,
             phraser: Box::new(DeterministicPhraser),
             caravan_day_last: 0,
@@ -2312,7 +2327,7 @@ impl LiveWorld {
 
         let matching: Vec<KnownFact> = if topic == "greeting" {
             citizen.facts.iter().filter(|f| f.category == "self").cloned().collect()
-        } else if matches!(topic, "ambitions" | "factions" | "gossip" | "case") {
+        } else if matches!(topic, "ambitions" | "factions" | "gossip" | "case" | "patron") {
             Vec::new()
         } else {
             citizen.facts.iter().filter(|f| f.category == topic).cloned().collect()
@@ -2334,6 +2349,19 @@ impl LiveWorld {
 
         let shortage_hint = self.economy.shortages.last().map(|s| s.as_str());
         let text = match topic {
+            "patron" => {
+                let (speech, note_up) = self.narrative.discuss_patron(
+                    &player_name,
+                    citizen_id,
+                    city,
+                    society,
+                    &self.politics,
+                );
+                if let Some(nu) = note_up {
+                    notebook_updates.push(nu);
+                }
+                speech
+            }
             "case" => {
                 if let Some((speech, note_up)) = self.mysteries.interview_about_case(
                     &player_name,
@@ -2548,6 +2576,18 @@ impl LiveWorld {
         if let Some(hid) = wf_lodg {
             direction_targets.push((hid, format!("My Lodging ({})", city.buildings[hid].name)));
         }
+        if self.narrative.current_act() >= 2 && !direction_targets.iter().any(|(id, _)| *id == self.narrative.act2_building_id) {
+            direction_targets.push((
+                self.narrative.act2_building_id,
+                format!("Grand Lead: {}", self.narrative.act2_building_name),
+            ));
+        }
+        if self.narrative.current_act() >= 3 && !direction_targets.iter().any(|(id, _)| *id == self.narrative.act3_building_id) {
+            direction_targets.push((
+                self.narrative.act3_building_id,
+                format!("Grand Lead: {}", self.narrative.act3_building_name),
+            ));
+        }
         for c in &self.mysteries.cases {
             if c.status == CaseStatus::Open && !direction_targets.iter().any(|(id, _)| *id == c.crime_scene_id) {
                 direction_targets.push((c.crime_scene_id, format!("Case Scene: {}", city.buildings[c.crime_scene_id].name)));
@@ -2682,6 +2722,20 @@ impl LiveWorld {
             .map(|p| p.name.clone())
             .ok_or_else(|| "Unknown player".to_string())?;
         let cur_abs = abs_day(self.year, self.day_of_year);
+        if GrandNarrative::is_grand_clue_id(clue_id) {
+            let (solved, writ) = self
+                .mysteries
+                .wayfarers
+                .get(&pname)
+                .map(|w| (w.cases_solved, w.writ_standing))
+                .unwrap_or((0, 10));
+            let (title, body, auto_pins) = self.narrative.inspect_grand_clue(&pname, clue_id, solved, writ)?;
+            for cid in auto_pins {
+                self.politics.pin_citizen_record(&pname, cid, cur_abs, "Named in Grand Conspiracy Signet Cache", society);
+            }
+            self.push_feed(format!("Grand Mystery Discovery: {pname} uncovered '{title}'! Check [J] → Grand Mystery."));
+            return Ok(format!("GRAND MYSTERY — {title}: {body}"));
+        }
         let (_case_id, title, deduction, named_culprit) = self.mysteries.inspect_clue(&pname, clue_id)?;
         if let Some(cid) = named_culprit {
             self.politics.pin_citizen_record(&pname, cid, cur_abs, "Named in hidden stash evidence", society);
@@ -2783,6 +2837,18 @@ impl LiveWorld {
         if let Some(ev) = feed_opt {
             self.push_feed(ev);
         }
+        if action == "hush_money" {
+            let ctitle = self
+                .mysteries
+                .cases
+                .iter()
+                .find(|c| c.id == case_id)
+                .map(|c| c.title.clone())
+                .unwrap_or_else(|| "a buried case".into());
+            if let Some(lead) = self.narrative.on_routine_case_completed(&pname, &ctitle) {
+                self.push_feed(lead);
+            }
+        }
         Ok(msg)
     }
 
@@ -2801,7 +2867,14 @@ impl LiveWorld {
             .map(|p| p.name.clone())
             .ok_or_else(|| "Unknown player".to_string())?;
         let cur_abs = abs_day(self.year, self.day_of_year);
-        let (correct, msg, coin_d, contributors, feed_opt) = self.mysteries.file_accusation(
+        let case_title = self
+            .mysteries
+            .cases
+            .iter()
+            .find(|c| c.id == case_id)
+            .map(|c| c.title.clone())
+            .unwrap_or_else(|| format!("Case #{case_id}"));
+        let (correct, mut msg, coin_d, contributors, feed_opt) = self.mysteries.file_accusation(
             &pname,
             case_id,
             suspect_id,
@@ -2821,6 +2894,10 @@ impl LiveWorld {
                     p.coin += coin_d;
                 }
             }
+            if let Some(lead) = self.narrative.on_routine_case_completed(&pname, &case_title) {
+                self.push_feed(lead.clone());
+                msg.push_str(&format!(" — {lead}"));
+            }
         } else if let Some(p) = self.players.get_mut(&player_id) {
             p.coin = (p.coin + coin_d).max(0);
         }
@@ -2828,6 +2905,51 @@ impl LiveWorld {
             self.push_feed(ev);
         }
         Ok(msg)
+    }
+
+    pub fn resolve_conspiracy_for_player(
+        &mut self,
+        player_id: u64,
+        mastermind_id: usize,
+        accomplice_id: Option<usize>,
+        archetype_key: &str,
+        ending_key: &str,
+        city: &City,
+        society: &mut Society,
+    ) -> Result<(bool, String), String> {
+        let pname = self
+            .players
+            .get(&player_id)
+            .map(|p| p.name.clone())
+            .ok_or_else(|| "Unknown player".to_string())?;
+        let cur_abs = abs_day(self.year, self.day_of_year);
+        let (won, msg, coin_d, feed_opt) = self.narrative.resolve_conspiracy(
+            &pname,
+            mastermind_id,
+            accomplice_id,
+            archetype_key,
+            ending_key,
+            city,
+            society,
+            &mut self.politics,
+            &mut self.mysteries,
+            self.year,
+            self.day_of_year,
+            cur_abs,
+        )?;
+        if won {
+            for p in self.players.values_mut() {
+                if self.narrative.contributors.contains(&p.name) || p.id == player_id {
+                    p.coin += coin_d;
+                }
+            }
+        } else if let Some(p) = self.players.get_mut(&player_id) {
+            p.coin = (p.coin + coin_d).max(0);
+        }
+        if let Some(ev) = feed_opt {
+            self.push_feed(ev);
+        }
+        Ok((won, msg))
     }
 
     pub fn accept_favor_for_player(&mut self, player_id: u64, citizen_id: usize, city: &City, society: &Society) -> Result<String, String> {
@@ -3059,7 +3181,27 @@ impl LiveWorld {
         }).collect();
         root.push_kv("players", Json::arr(players_j));
         root.push_kv("open_cases_count", Json::Int(self.mysteries.open_cases_count() as i64));
-        root.push_kv("clues", self.mysteries.active_clues_3d_json());
+        let (max_solved, max_writ) = self
+            .mysteries
+            .wayfarers
+            .values()
+            .fold((0u32, 10i32), |(ms, mw), wf| (ms.max(wf.cases_solved), mw.max(wf.writ_standing)));
+        let mut all_clues = match self.mysteries.active_clues_3d_json() {
+            Json::Arr(v) => v,
+            _ => Vec::new(),
+        };
+        all_clues.extend(self.narrative.active_clues_3d_json(max_solved, max_writ));
+        root.push_kv("clues", Json::arr(all_clues));
+
+        let mut nar = Json::obj();
+        nar.push_kv("act", Json::Int(self.narrative.current_act() as i64));
+        nar.push_kv("act_label", Json::str(self.narrative.act_label()));
+        nar.push_kv("objective", Json::str(self.narrative.current_objective_text()));
+        nar.push_kv("patron_name", Json::str(&self.narrative.patron_name));
+        nar.push_kv("sigil_name", Json::str(&self.narrative.sigil_name));
+        nar.push_kv("can_reckon", Json::Bool(self.narrative.can_attempt_reckoning()));
+        nar.push_kv("resolved", Json::Bool(self.narrative.resolution.is_some()));
+        root.push_kv("narrative", nar);
 
         let market_j: Vec<Json> = self.market.iter().map(|g| {
             let mut o = Json::obj();

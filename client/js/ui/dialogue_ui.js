@@ -22,6 +22,7 @@ export class DialogueUI {
     if (!d) return;
     const topics = [
       ['greeting', 'Intro'],
+      ['patron', 'Vanished Patron'],
       ['case', 'Investigate Case'],
       ['ambitions', 'Ambitions'],
       ['factions', 'Guilds & Council'],

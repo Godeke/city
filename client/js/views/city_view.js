@@ -1781,7 +1781,8 @@ export class CityView {
       } else {
         ce.meta = cl;
         if (ce.group.userData.ring) {
-          ce.group.userData.ring.material.color.setHex(cl.found ? 0x6ec284 : 0xf0c256);
+          const hex = cl.found ? 0x6ec284 : (cl.locked ? 0x8f7a5e : (cl.grand ? 0xd94848 : 0xf0c256));
+          ce.group.userData.ring.material.color.setHex(hex);
         }
       }
     }
@@ -1796,20 +1797,47 @@ export class CityView {
 
   buildClueMesh(cl) {
     const g = new THREE.Group();
+    const ringHex = cl.found ? 0x6ec284 : (cl.locked ? 0x8f7a5e : (cl.grand ? 0xd94848 : 0xf0c256));
     const ringMat = new THREE.MeshBasicMaterial({
-      color: cl.found ? 0x6ec284 : 0xf0c256,
+      color: ringHex,
       transparent: true,
-      opacity: 0.78,
+      opacity: cl.grand ? 0.9 : 0.78,
       side: THREE.DoubleSide,
     });
-    const ring = new THREE.Mesh(new THREE.RingGeometry(0.26, 0.36, 18), ringMat);
+    const ring = new THREE.Mesh(new THREE.RingGeometry(cl.grand ? 0.28 : 0.26, cl.grand ? 0.42 : 0.36, 20), ringMat);
     ring.rotation.x = -Math.PI / 2;
     ring.position.y = -0.06;
     g.add(ring);
     g.userData.ring = ring;
 
     let item;
-    if (cl.k === 'contraband_crate') {
+    if (cl.k === 'patron_letter' || cl.k === 'grand_ledger' || cl.k === 'vault_cipher') {
+      // Wax-sealed parchment folio with bright crimson wax seal!
+      item = new THREE.Group();
+      const paper = new THREE.Mesh(
+        new THREE.BoxGeometry(0.42, 0.06, 0.32),
+        new THREE.MeshStandardMaterial({ color: 0xf2e4c2, emissive: 0x3b2a10 })
+      );
+      const seal = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.065, 0.07, 0.04, 10),
+        new THREE.MeshStandardMaterial({ color: 0xb82424, emissive: 0x4a0b0b, roughness: 0.4 })
+      );
+      seal.position.set(0.04, 0.04, 0.04);
+      item.add(paper, seal);
+    } else if (cl.k === 'signet_cache') {
+      // Velvet-wrapped crimson & brass signet coffer!
+      item = new THREE.Group();
+      const box = new THREE.Mesh(
+        new THREE.BoxGeometry(0.36, 0.22, 0.28),
+        new THREE.MeshStandardMaterial({ color: 0x6b1824, emissive: 0x26060b, roughness: 0.65 })
+      );
+      const clasp = new THREE.Mesh(
+        new THREE.BoxGeometry(0.12, 0.08, 0.30),
+        new THREE.MeshStandardMaterial({ color: 0xe6b94c, metalness: 0.7, roughness: 0.25 })
+      );
+      clasp.position.y = 0.02;
+      item.add(box, clasp);
+    } else if (cl.k === 'contraband_crate') {
       item = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.34, 0.42), new THREE.MeshStandardMaterial({ color: 0x8f6234, flatShading: true }));
     } else if (cl.k === 'vial') {
       item = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.1, 0.28, 7), new THREE.MeshStandardMaterial({ color: 0x58c47a, emissive: 0x164022 }));

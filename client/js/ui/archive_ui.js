@@ -15,6 +15,7 @@ export class ArchiveUI {
     this.economy = null;
     this.notebook = null;
     this.casesData = null;
+    this.narrative = null;
     this.archiveCensus = null;
     this.serverMetrics = null;
     this.clientMetricHistory = [];
@@ -97,13 +98,28 @@ export class ArchiveUI {
 
   async refreshCases() {
     const pname = encodeURIComponent(this.getPlayerName());
-    const [cr, nr] = await Promise.all([
+    const [cr, nr, gr] = await Promise.all([
       fetch(`/api/cases?player=${pname}`),
       fetch(`/api/notebook?player=${pname}`),
+      fetch(`/api/narrative?player=${pname}`),
     ]);
     if (cr.ok) this.casesData = await cr.json();
     if (nr.ok) this.notebook = await nr.json();
-    if (this.isOpen && (this.tab === 'cases' || this.tab === 'map')) this.render();
+    if (gr.ok) this.narrative = await gr.json();
+    if (this.isOpen && (this.tab === 'cases' || this.tab === 'map' || this.tab === 'grand')) this.render();
+  }
+
+  async refreshNarrative() {
+    const pname = encodeURIComponent(this.getPlayerName());
+    const [gr, nr, cr] = await Promise.all([
+      fetch(`/api/narrative?player=${pname}`),
+      fetch(`/api/notebook?player=${pname}`),
+      fetch(`/api/cases?player=${pname}`),
+    ]);
+    if (gr.ok) this.narrative = await gr.json();
+    if (nr.ok) this.notebook = await nr.json();
+    if (cr.ok) this.casesData = await cr.json();
+    if (this.isOpen && this.tab === 'grand') this.render();
   }
 
   async refreshNotebook() {
@@ -177,6 +193,7 @@ export class ArchiveUI {
       if (this.tab === 'economy') this.refreshEconomy();
       if (this.tab === 'notebook') this.refreshNotebook();
       if (this.tab === 'cases' || this.tab === 'map') this.refreshCases();
+      if (this.tab === 'grand') this.refreshNarrative();
       if (this.tab === 'books') this.refreshArchiveCensus();
       if (this.tab === 'metrics') this.refreshMetrics(true);
       this.render();
@@ -203,6 +220,7 @@ export class ArchiveUI {
         </div>
 
         <div class="topic-row" style="margin-bottom:12px;">
+          <button class="btn-secondary ${this.tab === 'grand' ? 'active' : ''}" data-tab="grand" style="border-color:rgba(217,72,72,0.55);">Grand Mystery${this.narrative?.resolved ? ' ✓' : ''}</button>
           <button class="btn-secondary ${this.tab === 'map' ? 'active' : ''}" data-tab="map">City Map</button>
           <button class="btn-secondary ${this.tab === 'cases' ? 'active' : ''}" data-tab="cases">Cases (${openCasesCnt})</button>
           <button class="btn-secondary ${this.tab === 'notebook' ? 'active' : ''}" data-tab="notebook">Society (${knownCnt})</button>
@@ -225,6 +243,7 @@ export class ArchiveUI {
         if (this.tab === 'economy') this.refreshEconomy();
         if (this.tab === 'notebook') this.refreshNotebook();
         if (this.tab === 'cases' || this.tab === 'map') this.refreshCases();
+        if (this.tab === 'grand') this.refreshNarrative();
         if (this.tab === 'books') this.refreshArchiveCensus();
         if (this.tab === 'metrics') {
           this.refreshMetrics(true);
@@ -236,7 +255,9 @@ export class ArchiveUI {
     });
 
     const body = this.el.querySelector('#arc-body');
-    if (this.tab === 'map') {
+    if (this.tab === 'grand') {
+      this.renderGrandMystery(body);
+    } else if (this.tab === 'map') {
       this.renderParchmentMap(body);
     } else if (this.tab === 'cases') {
       this.renderCasesBoard(body);
@@ -1715,5 +1736,165 @@ export class ArchiveUI {
       `
       )
       .join('');
+  }
+
+  renderGrandMystery(body) {
+    const nar = this.narrative;
+    if (!nar) {
+      body.innerHTML = '<p class="meta">Loading Grand Conspiracy dossier...</p>';
+      return;
+    }
+    const knownCits = (this.notebook?.known_citizens || []).slice().sort((a, b) => a.name.localeCompare(b.name));
+    const acts = [
+      [1, 'Act I: Summons'],
+      [2, 'Act II: Cipher'],
+      [3, 'Act III: Inner Circle'],
+      [4, 'Act IV: Reckoning'],
+    ];
+
+    body.innerHTML = `
+      <div class="card" style="border-color:rgba(217,72,72,0.55);background:rgba(48,18,22,0.38);">
+        <div class="card-header">
+          <span class="card-title" style="font-size:15px;color:#ffd28a;">The Vanished Patron — ${nar.patron_name} (${nar.patron_title})</span>
+          <span class="badge ${nar.resolved ? 'fresh' : 'council'}">${nar.act_label}</span>
+        </div>
+        <div class="meta" style="color:var(--text);margin-top:4px;">${nar.patron_note}</div>
+        <div class="delta-banner" style="margin-top:8px;">
+          <strong>Current Lead:</strong> ${nar.objective}
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
+          ${acts.map(([num, lbl]) => {
+            const done = nar.act > num || nar.resolved;
+            const cur = nar.act === num && !nar.resolved;
+            return `<span class="badge ${done ? 'fresh' : cur ? 'council' : ''}" style="${!done && !cur ? 'opacity:0.45;' : ''}">${done ? '✓ ' : ''}${lbl}</span>`;
+          }).join('')}
+        </div>
+      </div>
+
+      ${nar.resolved && nar.resolution ? `
+        <div class="card" style="border-color:rgba(110,194,132,0.65);background:rgba(22,52,32,0.4);">
+          <div class="card-header">
+            <span class="card-title" style="color:#9cf0b3;">★ ${nar.resolution.headline}</span>
+            <span class="badge fresh">${nar.resolution.ending_title}${nar.resolution.flawless ? ' • Flawless!' : ''}</span>
+          </div>
+          <div class="meta" style="color:var(--text);margin-top:4px;">
+            Plot: <strong>${nar.resolution.conspiracy_title}</strong> • Mastermind: <strong>${nar.resolution.mastermind_name}</strong> • Accomplice: <strong>${nar.resolution.accomplice_name}</strong>
+          </div>
+          <div class="meta" style="margin-top:4px;">${nar.resolution.aftermath}</div>
+          <div style="margin-top:8px;">
+            <button id="grand-view-epilogue" class="btn-primary">Read Full Historical Victory Epilogue</button>
+          </div>
+        </div>
+      ` : ''}
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:10px;">
+        <div>
+          <h3>Physical Conspiracy Evidence (${(nar.clues || []).filter((c) => c.found).length}/${(nar.clues || []).length})</h3>
+          ${(nar.clues || []).map((cl) => `
+            <div class="card" style="${cl.found ? 'border-color:rgba(110,194,132,0.5);' : cl.locked ? 'opacity:0.72;' : 'border-color:rgba(217,72,72,0.45);'}">
+              <div class="card-header">
+                <span class="card-title">${cl.title}</span>
+                <span class="badge ${cl.found ? 'fresh' : cl.locked ? 'aging' : 'council'}">${cl.found ? 'Uncovered' : cl.locked ? `Locked (Solve ${cl.req_cases} Case or ${cl.req_writ} Writ)` : `Act ${cl.act} • Ready`}</span>
+              </div>
+              <div class="meta">Location: <strong>${cl.building_name}</strong> (${cl.floor > 0 ? `Floor ${cl.floor + 1} Upstairs` : 'Ground Floor'})</div>
+              ${cl.found ? `
+                <div class="meta" style="color:#f5e6c4;margin-top:5px;line-height:1.45;white-space:pre-line;">${cl.body}</div>
+                <div class="delta-banner" style="margin-top:6px;"><strong>Deduction:</strong> ${cl.deduction}</div>
+              ` : `<div class="meta" style="margin-top:4px;"><em>${cl.locked ? 'Raise your Civic Writ Standing by solving Watch cases to unseal this lead.' : 'Visit this location and press [E] on the crimson wax-sealed clue.'}</em></div>`}
+            </div>
+          `).join('')}
+        </div>
+
+        <div>
+          <h3>Hidden Threads in Routine Watch Cases (${(nar.threads || []).filter((t) => t.unlocked).length}/${(nar.threads || []).length})</h3>
+          ${(nar.threads || []).map((th) => `
+            <div class="card" style="${th.unlocked ? 'border-color:rgba(212,168,83,0.55);' : 'opacity:0.65;'}">
+              <div class="card-header">
+                <span class="card-title">Thread #${th.index}: ${th.title}</span>
+                <span class="badge ${th.unlocked ? 'fresh' : ''}">${th.unlocked ? 'Decoded' : 'Hidden'}</span>
+              </div>
+              ${th.unlocked ? `
+                <div class="meta" style="color:var(--gold-bright);">Found via: ${th.source_case}</div>
+                <div class="meta" style="color:var(--text);margin-top:4px;line-height:1.45;">${th.text}</div>
+              ` : `<div class="meta">Solve routine procedural Watch cases on the <strong>Cases</strong> tab — culprits carry hidden ciphers linking upward to the conspiracy!</div>`}
+            </div>
+          `).join('')}
+
+          ${nar.suspect_notes && nar.suspect_notes.length > 0 ? `
+            <h3>Witness &amp; Suspect Reactions (${nar.suspect_notes.length})</h3>
+            <div class="card">
+              ${nar.suspect_notes.map((n) => `<div class="meta" style="color:var(--text);margin-bottom:5px;">• ${n}</div>`).join('')}
+            </div>
+          ` : `
+            <h3>Ask About ${nar.patron_name}</h3>
+            <div class="card">
+              <div class="meta">Speak with the Innkeeper at <strong>${nar.home_inn_name}</strong>, Archivists, Councilors, or suspects and click the <strong>Vanished Patron</strong> topic to record reactions here.</div>
+            </div>
+          `}
+        </div>
+      </div>
+
+      ${!nar.resolved ? `
+        <div class="card" style="margin-top:12px;border-color:rgba(212,168,83,0.65);background:rgba(42,32,16,0.42);">
+          <div class="card-header">
+            <span class="card-title" style="font-size:15px;color:var(--gold-bright);">⚔ The Grand Reckoning (Climax &amp; Resolution)</span>
+            <span class="badge ${nar.can_reckon ? 'fresh' : 'aging'}">${nar.can_reckon ? 'Ready to File' : 'Gather 2+ Leads First'}</span>
+          </div>
+          ${!nar.can_reckon ? `
+            <p class="meta">Read the Wax-Sealed Letter upstairs in Room 1 at <strong>${nar.home_inn_name}</strong> and uncover at least one additional Grand Mystery clue or Hidden Case Thread to unlock the Grand Reckoning.</p>
+          ` : `
+            <p class="meta" style="color:var(--text);">
+              Cross-check your leads in the <strong>Grand Archive Civic Census Roll</strong> (pin suspects so they appear below), then name the <strong>Mastermind</strong>, their <strong>Accomplice</strong> (for a Flawless Deduction), the <strong>True Plot</strong>, and choose how to seal the city's fate:
+            </p>
+            <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:8px;">
+              <div>
+                <label class="meta"><strong>1. The Mastermind</strong> (Required)</label>
+                <select id="grand-mm-select" style="width:100%;margin-top:3px;background:#182130;color:var(--text);border:1px solid rgba(255,255,255,0.18);border-radius:6px;padding:6px;">
+                  ${knownCits.length === 0
+                    ? '<option value="">Pin suspects via Grand Archive or meet citizens first</option>'
+                    : knownCits.map((c) => `<option value="${c.id}">${c.name} (${c.profession}${c.council_title ? ` • ${c.council_title}` : ''})</option>`).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="meta"><strong>2. The Accomplice</strong> (Flawless Bonus)</label>
+                <select id="grand-ac-select" style="width:100%;margin-top:3px;background:#182130;color:var(--text);border:1px solid rgba(255,255,255,0.18);border-radius:6px;padding:6px;">
+                  <option value="">(Unsure / Mastermind Only)</option>
+                  ${knownCits.map((c) => `<option value="${c.id}">${c.name} (${c.profession})</option>`).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="meta"><strong>3. The True Plot</strong> (Required)</label>
+                <select id="grand-plot-select" style="width:100%;margin-top:3px;background:#182130;color:var(--text);border:1px solid rgba(255,255,255,0.18);border-radius:6px;padding:6px;">
+                  ${(nar.plot_options || []).map((p) => `<option value="${p.key}">${p.title}</option>`).join('')}
+                </select>
+              </div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
+              <button class="btn-primary" data-grand-end="expose" ${knownCits.length === 0 ? 'disabled' : ''}>⚖ Expose Before the City Council</button>
+              <button class="btn-secondary" data-grand-end="exile" ${knownCits.length === 0 ? 'disabled' : ''}>🕊 Negotiate a Quiet Exile</button>
+              <button class="btn-secondary" data-grand-end="bargain" style="border-color:rgba(217,72,72,0.5);" ${knownCits.length === 0 ? 'disabled' : ''}>🗝 Broker a Shadow Bargain</button>
+            </div>
+          `}
+        </div>
+      ` : ''}
+    `;
+
+    body.querySelector('#grand-view-epilogue')?.addEventListener('click', () => {
+      if (this.hooks.onShowEpilogue) this.hooks.onShowEpilogue(nar);
+    });
+    body.querySelectorAll('[data-grand-end]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mmSel = body.querySelector('#grand-mm-select');
+        const acSel = body.querySelector('#grand-ac-select');
+        const plSel = body.querySelector('#grand-plot-select');
+        if (!mmSel || !mmSel.value) return;
+        const mmId = Number(mmSel.value);
+        const acId = acSel && acSel.value !== '' ? Number(acSel.value) : null;
+        const plotKey = plSel ? plSel.value : '';
+        if (this.hooks.onResolveConspiracy) {
+          this.hooks.onResolveConspiracy(mmId, acId, plotKey, btn.dataset.grandEnd);
+        }
+      });
+    });
   }
 }

@@ -140,6 +140,21 @@ Completes the detective deduction loop across every mystery archetype without br
 - **Distinct Role-Based Witness Sightings & Alibis**: Each case's designated witnesses hold unique observational leads (cloak color & build seen, direction fled / district, guild badge / rank, or vouching an innocent coworker's alibi) logged individually under **Witness Sightings** on the Case Board, while unrelated passersby point players toward the crime scene, named witnesses, or the Grand Archive.
 - **Detective UX Polish**: Floor-strict 3D clue inspection (`|dy| < 1.9m`), indoor-priority `Nearby Citizens` sorting, automatic suspect unlocking from inspected Shop Charters & Clue #4 stashes, clean Chronicle player phrasing, and ascending Case Board ordering.
 
+### Stage 8 — The Vanished Patron & The Grand Conspiracy (Overarching Narrative & Win Condition)
+Unifies the entire multi-scale world into a seed-driven overarching detective narrative with a clear arrival hook, escalating breadcrumbs inside routine cases, physical conspiracy evidence, and multiple endings:
+- **Opening Hook — The Vanished Patron**: Every Wayfarer arrives summoned by a respected local benefactor (drawn from the city's real society & archives) who pre-paid their first night in **Room 1** of *The Wayfarer's Rest Inn*, then vanished under suspicious circumstances before their arrival. A physical 3D **Wax-Sealed Summons Letter** awaits upstairs in Room 1 (`[E]` to inspect), explaining why the Wayfarer must earn Civic Writ standing and follow the patron's unfinished trail.
+- **Four Seed-Driven Procedural Conspiracy Archetypes**: Each world seed deterministically generates one overarching plot anchored to real Stage 2–5 polities, Great Houses, Councilors, and Era 1 landmarks:
+  1. *The Shadow Charter Cabal* (a Councilor & faction accomplice orchestrating local crises to seize emergency civic powers).
+  2. *The Forged Founding Charter* (a Great House & Archive accomplice altering Era 1 records to erase a rival founding line).
+  3. *The Distant Envoy's Pact* (a civic insider funneling treasury silver & secrets to a real rival Stage 2 polity).
+  4. *The Sunken Era 1 Secret* (a high insider covering up a perilous historical truth buried in the city's Era 1 Antiquity Ruins).
+- **Hidden Threads Inside Routine Cases & Physical Act Sites**: Solving routine procedural cases uncovers recurring **Conspiracy Ciphers & Handler Leads** automatically pinned to the **Grand Mystery** board in `[J]`. In parallel, physical 3D **Conspiracy Evidence** props spawn across Room 1 (Act I), the Grand Archive / Guild Hall mezzanine (Act II), the Keep / Era 1 Ruins (Act III), and the conspirators' private premises — unlocked as Civic Writ Standing rises, complemented by a dedicated **`Vanished Patron`** dialogue topic with innkeepers, archivists, witnesses, and suspects.
+- **Grand Reckoning, Multiple Endings & Endless Sandbox**: Once the Wayfarer deduces the **Mastermind**, **Accomplice**, and **True Plot**, they can trigger the **Grand Reckoning** with three distinct endings:
+  1. *Expose Before the City Council* (public trial, Mastermind ousted/exiled, Patron vindicated, permanent Citizen's Writ & monument).
+  2. *Broker a Shadow Bargain* (private leverage, substantial silver payout & Writ immunity, Cabal ascends in secret).
+  3. *Negotiate a Quiet Exile* (bloodless resignation, balanced faction peace, Patron's findings sealed honorably).
+  Resolving the Grand Conspiracy presents a full **Historical Victory Epilogue** projecting the next century of the city's history, permanently reshapes Council/faction state, and lets players continue exploring in **Endless Sandbox** mode or forge a fresh planet seed.
+
 ---
 
 ## 4. Repository Layout
